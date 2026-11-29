@@ -77,7 +77,6 @@ import io.liquidkit.LiquidKitPressButton
 import io.liquidkit.LiquidKitSegmentedPicker
 import io.liquidkit.LiquidKitSheet
 import io.liquidkit.LiquidKitSheetDetent
-import io.liquidkit.LiquidKitStepper
 import io.liquidkit.LiquidKitSwipeAction
 import io.liquidkit.LiquidKitSwipeActions
 import io.liquidkit.LiquidKitSymbol
@@ -680,7 +679,6 @@ fun SafariModalsHost(
 
     // 4. Page Zoom & Appearance Sheet
     if (state.showZoomSheet) {
-        val tab = state.activeTab
         LiquidKitSheet(
             onDismissRequest = { state.showZoomSheet = false },
             title = "页面缩放与显示",
@@ -690,17 +688,7 @@ fun SafariModalsHost(
             colors = colors,
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                LiquidKitStepper(
-                    label = "文字缩放",
-                    value = tab.pageZoom,
-                    onChange = { next ->
-                        state.updateTab(tab.id) { it.copy(pageZoom = next) }
-                        state.persist()
-                    },
-                    range = 50..200,
-                    tint = accentBlue,
-                    colors = colors,
-                )
+                WebsiteZoomSetting(state, accentBlue, colors)
 
                 LiquidKitOpacitySlider(
                     value = state.glassOpacity,

@@ -11,8 +11,8 @@ android {
         applicationId = "com.terra.browser"
         minSdk = 24
         targetSdk = 37
-        versionCode = 7
-        versionName = "1.0.7"
+        versionCode = 20
+        versionName = "1.0.20"
     }
 
     buildFeatures {
@@ -53,6 +53,7 @@ dependencies {
     implementation(libs.androidx.material.icons.extended)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.webkit)
     implementation(libs.compose.foundation)
     implementation(libs.compose.animation)
     implementation(libs.compose.ui)

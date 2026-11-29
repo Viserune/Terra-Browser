@@ -2,8 +2,13 @@ package com.terra.browser.webview
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Canvas
+import android.os.Bundle
+import android.os.SystemClock
 import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.webkit.WebView
 import com.terra.browser.model.ContextHitInfo
 import com.terra.browser.model.ContextHitType
@@ -14,7 +19,40 @@ data class ReadingPosition(val url: String, val xPx: Int, val yPx: Int)
 
 @SuppressLint("ViewConstructor")
 class TerraWebView(context: Context) : WebView(context) {
-    var onScrollDelta: ((dy: Int, scrollY: Int) -> Unit)? = null
+    private var afterDraw: Runnable? = null
+
+    // Chromium promises the requested visual state on the next draw. Bitmap thumbnail draws
+    // can also call onDraw, so only the attached view's screen draw may release the preview.
+    internal fun afterVisualFrame(onFrame: () -> Unit): () -> Unit {
+        var cancelled = false
+        val delivery = Runnable { if (!cancelled) onFrame() }
+        postVisualStateCallback(0L, object : VisualStateCallback() {
+            override fun onComplete(requestId: Long) {
+                if (!cancelled) {
+                    afterDraw = delivery
+                    postInvalidateOnAnimation()
+                }
+            }
+        })
+        return {
+            cancelled = true
+            if (afterDraw === delivery) afterDraw = null
+            removeCallbacks(delivery)
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val delivery = afterDraw ?: return
+        if (isShown && (canvas.isHardwareAccelerated || !isHardwareAccelerated)) {
+            afterDraw = null
+            post(delivery)
+        }
+    }
+
+    internal val pageScrollGesture = PageScrollGesture(this)
+    var onViewportScrolled: ((dy: Int) -> Unit)? = null
+    private var lastDiscreteScrollAt = -1000L
     var onLongPressHit: ((ContextHitInfo) -> Unit)? = null
     var onTopInteraction: ((topSafeOffsetPx: Float, pullRefreshPx: Float, isDragging: Boolean) -> Unit)? = null
     var onPullRefreshTrigger: (() -> Unit)? = null
@@ -80,7 +118,7 @@ class TerraWebView(context: Context) : WebView(context) {
             }
         }
 
-    private var activePointerId = MotionEvent.INVALID_POINTER_ID
+    private var multiTouchSequence = false
     private var lastTouchX = 0f
     private var lastTouchY = 0f
     private var downTouchX = 0f
@@ -91,13 +129,14 @@ class TerraWebView(context: Context) : WebView(context) {
     private var refreshThresholdCrossed = false
 
     fun resetTopSafeOffset() {
+        isVerticalScrollBarEnabled = false
         currentTopSafeOffsetPx = topSafeInsetPx
         currentPullPx = 0f
         rawPullAccumPx = 0f
         handlingTopGesture = false
         horizontalScrollLocked = false
         refreshThresholdCrossed = false
-        activePointerId = MotionEvent.INVALID_POINTER_ID
+        multiTouchSequence = false
         onTopInteraction?.invoke(currentTopSafeOffsetPx, 0f, false)
     }
 
@@ -163,10 +202,59 @@ class TerraWebView(context: Context) : WebView(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) lastDiscreteScrollAt = -1000L
+        pageScrollGesture.beforeTouch(event)
+        val handled = handlePageTouch(event)
+        pageScrollGesture.afterTouch(event)
+        return handled
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_SCROLL) beginDiscreteScroll()
+        return super.onGenericMotionEvent(event)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        when (keyCode) {
+            KeyEvent.KEYCODE_PAGE_UP, KeyEvent.KEYCODE_PAGE_DOWN, KeyEvent.KEYCODE_DPAD_UP,
+            KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_MOVE_HOME, KeyEvent.KEYCODE_MOVE_END,
+            KeyEvent.KEYCODE_SPACE -> beginDiscreteScroll()
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+        when (action) {
+            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD,
+            android.R.id.accessibilityActionScrollUp, android.R.id.accessibilityActionScrollDown ->
+                beginDiscreteScroll()
+        }
+        return super.performAccessibilityAction(action, arguments)
+    }
+
+    private fun beginDiscreteScroll() {
+        multiTouchSequence = false
+        lastDiscreteScrollAt = SystemClock.uptimeMillis()
+    }
+
+    private fun handlePageTouch(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) multiTouchSequence = false
+        if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN && !multiTouchSequence) {
+            multiTouchSequence = true
+            if (handlingTopGesture || sentCancelToSuper) {
+                handlingTopGesture = false
+                currentPullPx = 0f
+                rawPullAccumPx = 0f
+                refreshThresholdCrossed = false
+                onTopInteraction?.invoke(currentTopSafeOffsetPx, 0f, false)
+                resumeWebTouch(event, if (event.actionIndex == 0) 1 else 0)
+            }
+        }
+        // The remaining finger and the compositor's final scroll belong to the same pinch.
+        if (multiTouchSequence) return super.onTouchEvent(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 pendingReadingPosition = null
-                activePointerId = event.getPointerId(0)
                 lastTouchX = event.getX(0)
                 lastTouchY = event.getY(0)
                 downTouchX = lastTouchX
@@ -178,28 +266,9 @@ class TerraWebView(context: Context) : WebView(context) {
                 return super.onTouchEvent(event)
             }
 
-            MotionEvent.ACTION_POINTER_UP -> {
-                val actionIdx = event.actionIndex
-                if (event.pointerCount > 1 && event.getPointerId(actionIdx) == activePointerId) {
-                    val newIdx = if (actionIdx == 0) 1 else 0
-                    if (newIdx in 0 until event.pointerCount) {
-                        activePointerId = event.getPointerId(newIdx)
-                        lastTouchX = event.getX(newIdx)
-                        lastTouchY = event.getY(newIdx)
-                    }
-                }
-                return super.onTouchEvent(event)
-            }
-
             MotionEvent.ACTION_MOVE -> {
-                val ptrIdx = if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
-                    event.findPointerIndex(activePointerId)
-                } else {
-                    0
-                }
-                if (ptrIdx !in 0 until event.pointerCount) return super.onTouchEvent(event)
-                val x = event.getX(ptrIdx)
-                val y = event.getY(ptrIdx)
+                val x = event.x
+                val y = event.y
                 val dx = x - lastTouchX
                 val dy = y - lastTouchY
                 lastTouchX = x
@@ -230,6 +299,7 @@ class TerraWebView(context: Context) : WebView(context) {
                             if (currentPullPx <= 0f && rawPullAccumPx <= 0f) {
                                 handlingTopGesture = false
                                 onTopInteraction?.invoke(currentTopSafeOffsetPx, 0f, false)
+                                resumeWebTouch(event)
                                 return super.onTouchEvent(event)
                             }
                         }
@@ -240,19 +310,7 @@ class TerraWebView(context: Context) : WebView(context) {
                             // Top safe offset reached 0: hand off cleanly into WebView scroll
                             onTopInteraction?.invoke(0f, 0f, false)
                             handlingTopGesture = false
-                            if (sentCancelToSuper) {
-                                sentCancelToSuper = false
-                                val synthDown = MotionEvent.obtain(
-                                    event.eventTime,
-                                    event.eventTime,
-                                    MotionEvent.ACTION_DOWN,
-                                    x,
-                                    y,
-                                    0,
-                                )
-                                super.onTouchEvent(synthDown)
-                                synthDown.recycle()
-                            }
+                            resumeWebTouch(event)
                             return super.onTouchEvent(event)
                         }
                     } else if (dy > 0f && (currentTopSafeOffsetPx < topSafeInsetPx || currentPullPx > 0f || handlingTopGesture || abs(dy) > 0.5f)) {
@@ -278,7 +336,6 @@ class TerraWebView(context: Context) : WebView(context) {
 
             MotionEvent.ACTION_UP,
             MotionEvent.ACTION_CANCEL -> {
-                activePointerId = MotionEvent.INVALID_POINTER_ID
                 horizontalScrollLocked = false
                 if (handlingTopGesture) {
                     val shouldRefresh = currentPullPx >= refreshThresholdPx && event.actionMasked == MotionEvent.ACTION_UP
@@ -310,17 +367,36 @@ class TerraWebView(context: Context) : WebView(context) {
         }
     }
 
+    private fun resumeWebTouch(event: MotionEvent, pointer: Int = 0) {
+        if (!sentCancelToSuper) return
+        sentCancelToSuper = false
+        val properties = MotionEvent.PointerProperties().also { event.getPointerProperties(pointer, it) }
+        val coords = MotionEvent.PointerCoords().also { event.getPointerCoords(pointer, it) }
+        val down = MotionEvent.obtain(event.eventTime, event.eventTime, MotionEvent.ACTION_DOWN,
+            1, arrayOf(properties), arrayOf(coords), event.metaState, event.buttonState,
+            event.xPrecision, event.yPrecision, event.deviceId, event.edgeFlags, event.source, event.flags)
+        super.onTouchEvent(down)
+        down.recycle()
+    }
+
     override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
         super.onScrollChanged(l, t, oldl, oldt)
-        if (!handlingTopGesture && t > scrollCollapseMinPx && currentTopSafeOffsetPx > 0.5f) {
+        if (!multiTouchSequence && !handlingTopGesture && t > scrollCollapseMinPx && currentTopSafeOffsetPx > 0.5f) {
             currentTopSafeOffsetPx = 0f
             currentPullPx = 0f
             onTopInteraction?.invoke(0f, 0f, false)
-        } else if (t == 0 && oldt > 0 && !handlingTopGesture) {
+        } else if (!multiTouchSequence && !handlingTopGesture && t == 0 && oldt > 0) {
             currentTopSafeOffsetPx = topSafeInsetPx
             currentPullPx = 0f
             onTopInteraction?.invoke(currentTopSafeOffsetPx, 0f, false)
         }
-        onScrollDelta?.invoke(t - oldt, t)
+        if (t != oldt) {
+            pageScrollGesture.contentMoved()
+            if (SystemClock.uptimeMillis() - lastDiscreteScrollAt < 450L) {
+                isVerticalScrollBarEnabled = true
+                pageScrollGesture.observer?.discreteScroll(t - oldt, t)
+            }
+            onViewportScrolled?.invoke(t - oldt)
+        }
     }
 }

@@ -377,6 +377,15 @@ object BrowserUrlUtils {
         return buildSearchUrl(searchEngine.queryTemplate, encoded)
     }
 
+    /** The exact HTTP host used for website preferences, including subdomains. */
+    fun websiteHost(url: String): String? {
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return null
+        return runCatching {
+            val host = java.net.URL(url).host.trimEnd('.').lowercase(Locale.ROOT)
+            if (host.contains(':')) host else java.net.IDN.toASCII(host).takeIf { it.isNotEmpty() }
+        }.getOrNull()
+    }
+
     fun displayHost(url: String): String {
         val trimmed = url.trim()
         if (trimmed.isEmpty()) return ""
@@ -454,24 +463,24 @@ object BrowserUrlUtils {
         return null
     }
 
-    fun isUniformBlankSample(pixels: IntArray): Boolean {
-        if (pixels.isEmpty()) return true
-        val base = pixels[0]
+    fun isUniformBlankSample(pixels: IntArray, base: Int = pixels.firstOrNull() ?: 0): Boolean {
+        val baseA = base ushr 24
         val baseR = (base shr 16) and 0xFF
         val baseG = (base shr 8) and 0xFF
         val baseB = base and 0xFF
-        var matchCount = 0
         for (px in pixels) {
+            val a = px ushr 24
             val r = (px shr 16) and 0xFF
             val g = (px shr 8) and 0xFF
             val b = px and 0xFF
-            if (kotlin.math.abs(r - baseR) <= 6 &&
-                kotlin.math.abs(g - baseG) <= 6 &&
-                kotlin.math.abs(b - baseB) <= 6
+            if (kotlin.math.abs(a - baseA) > 6 ||
+                kotlin.math.abs(r - baseR) > 6 ||
+                kotlin.math.abs(g - baseG) > 6 ||
+                kotlin.math.abs(b - baseB) > 6
             ) {
-                matchCount++
+                return false
             }
         }
-        return matchCount * 100 >= pixels.size * 96
+        return true
     }
 }

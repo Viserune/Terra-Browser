@@ -1,28 +1,33 @@
 package com.terra.browser.ui
 
-import android.os.Build
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.DragScope
+import androidx.compose.foundation.gestures.DraggableState
+import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,7 +43,6 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.displayCutout
-import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -54,17 +58,18 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.PagerSnapDistance
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -76,12 +81,15 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
@@ -89,16 +97,22 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.ColorProducer
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.RectangleShape
@@ -110,22 +124,38 @@ import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
@@ -144,7 +174,6 @@ import com.terra.browser.state.TerraBrowserState
 import com.terra.browser.webview.TerraWebViewPool
 import io.liquidkit.LiquidKitAnchoredMenuHost
 import io.liquidkit.LiquidKitContextMenuHost
-import io.liquidkit.LiquidKitGlassSurface
 import io.liquidkit.LiquidKitHaptic
 import io.liquidkit.LiquidKitIconButton
 import io.liquidkit.LiquidKitMenuActivation
@@ -166,14 +195,45 @@ import io.liquidkit.rememberLiquidKitBackdrop
 import io.liquidkit.rememberLiquidKitHaptics
 import io.liquidkit.rememberLiquidKitMenuState
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
 
-private val OverviewAccentBlue = Color(0xFF0A84FF)
+private val OverviewAccentBlue = Color(0xFF0083F8)
+private val OverviewLightTop = Color(0xFFE8DACF)
+private val OverviewLightBottom = Color(0xFFCCCCD0)
+
+private data class OverviewControlColors(
+    val button: Color,
+    val toolbarButton: Color,
+    val track: Color,
+    val selection: Color,
+    val trackOutline: Color,
+)
+
+private val LightOverviewControls = OverviewControlColors(
+    button = Color(0xFFE1E1E5),
+    toolbarButton = Color(0xFFF4EAE2),
+    track = Color(0xFFD2D2D8),
+    selection = Color(0xFFF9F9FC),
+    trackOutline = Color(0x44757880),
+)
+private val DarkOverviewControls = OverviewControlColors(
+    button = Color(0xFF343539),
+    toolbarButton = Color(0xFF343539),
+    track = Color(0xFF242529),
+    selection = Color(0xFF505156),
+    trackOutline = Color(0x44AAAAAF),
+)
+
+private val GroupLabelStyle = TextStyle(fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+private const val SwipeLiftScale = 1.085f
 private val OverviewCardShape = RoundedCornerShape(18.dp)
 private val OverviewFaviconShape = RoundedCornerShape(4.dp)
 private val OverviewPillShape = RoundedCornerShape(26.dp)
@@ -205,69 +265,40 @@ internal fun overviewGridCols(layoutProfile: BrowserLayoutProfile, widthDp: Floa
 }
 
 internal fun overviewCardAspectRatio(layoutProfile: BrowserLayoutProfile, widthDp: Float, heightDp: Float): Float = when (layoutProfile) {
-    BrowserLayoutProfile.PHONE_PORTRAIT -> 0.68f
+    BrowserLayoutProfile.PHONE_PORTRAIT -> 0.71f
     BrowserLayoutProfile.TABLET_LANDSCAPE -> if (widthDp < heightDp) 0.72f else 1.12f
     BrowserLayoutProfile.PHONE_LANDSCAPE -> 1.16f
 }
 
-internal fun computeExpectedOverviewCardRect(
-    state: TerraBrowserState,
-    tabId: String,
-    layoutProfile: BrowserLayoutProfile,
-    rootWidthPx: Float,
-    rootHeightPx: Float,
-    statusBarTopPx: Float,
-    densityPx: Float,
-    cutoutStartPx: Float = 0f,
-    cutoutEndPx: Float = 0f,
-): Rect {
-    val tab = state.tabs.firstOrNull { it.id == tabId }
-    val group = tab?.let { t -> state.tabGroups.firstOrNull { it.id == t.groupId } } ?: state.activeGroup
-    val allTabs = state.tabsInGroup(group.id, includeSearchFilter = false)
-    val pinnedCount = allTabs.count { it.isPinned }
-    val regularTabs = allTabs.filter { !it.isPinned }
-    val idx = regularTabs.indexOfFirst { it.id == tabId }.coerceAtLeast(0)
+private enum class CardGesture { Pending, Lift, Swipe, Menu, Reorder, TapCandidate }
 
-    val widthDp = rootWidthPx / densityPx.coerceAtLeast(1f)
-    val heightDp = rootHeightPx / densityPx.coerceAtLeast(1f)
-    val cols = overviewGridCols(layoutProfile, widthDp, heightDp)
-    val aspectRatio = overviewCardAspectRatio(layoutProfile, widthDp, heightDp)
-    val padH = 16f * densityPx
-    val gapH = 14f * densityPx
-    val gapV = 16f * densityPx
-    val titleRowH = 24f * densityPx
-    val isTablet = layoutProfile == BrowserLayoutProfile.TABLET_LANDSCAPE
-    val gridTopPad = statusBarTopPx + when {
-        isTablet -> 72f * densityPx
-        layoutProfile == BrowserLayoutProfile.PHONE_LANDSCAPE -> 58f * densityPx
-        else -> 70f * densityPx
-    }
-    var yOffset = gridTopPad
-    if (!group.isDefault) {
-        yOffset += 50f * densityPx
-    }
-    if (pinnedCount > 0) {
-        yOffset += 54f * densityPx
-    }
+private data class DismissingTabCard(
+    val tab: BrowserTab,
+    val thumbnail: ImageBitmap?,
+    val favicon: ImageBitmap?,
+    val active: Boolean,
+    val position: Offset,
+    val widthPx: Int,
+    val startX: Float,
+    val velocity: Float,
+    val scale: Float,
+)
 
-    val usableW = (rootWidthPx - cutoutStartPx - cutoutEndPx).coerceAtLeast(1f)
-    val cardW = ((usableW - padH * 2f - gapH * (cols - 1)) / cols.toFloat()).coerceAtLeast(1f)
-    val previewH = cardW / aspectRatio
-    val col = idx % cols
-    val row = idx / cols
-    val left = cutoutStartPx + padH + col * (cardW + gapH)
-    val top = yOffset + row * (previewH + titleRowH + gapV)
-    return Rect(left, top, left + cardW, top + previewH)
-}
+private data class OverviewCardLift(val bounds: Rect, val scale: Float, val aspect: Float)
 
 @Composable
-fun TabOverviewScreen(
+internal fun TabOverviewScreen(
     state: TerraBrowserState,
     pool: TerraWebViewPool,
     backdrop: Backdrop,
     overviewProgressProvider: () -> Float,
     cardBoundsMap: MutableMap<String, Rect>,
+    gridLayout: OverviewGridLayout,
+    viewport: OverviewGridViewport,
+    startPageTopPadding: Dp,
     onSelectTab: (BrowserTab) -> Unit,
+    onCardSpread: (ExpandingTab) -> Unit,
+    onCardSpreadEnd: (Boolean) -> Unit,
     onCreateNewTab: (groupId: String) -> Unit,
     onCloseOverview: () -> Unit,
     isBlurred: Boolean = false,
@@ -296,6 +327,7 @@ fun TabOverviewScreen(
     )
 
     var menuGroupScrollJob by remember { mutableStateOf<Job?>(null) }
+    var isScrubbingGroupPill by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.activeGroupId, state.tabGroups.size) {
         val target = state.tabGroups.indexOfFirst { it.id == state.activeGroupId }
@@ -304,20 +336,24 @@ fun TabOverviewScreen(
         }
     }
 
-    LaunchedEffect(pagerState.settledPage, state.tabGroups.size) {
-        val grp = state.tabGroups.getOrNull(pagerState.settledPage)
-        if (grp != null && grp.id != state.activeGroupId) {
-            state.selectGroup(grp.id)
+    LaunchedEffect(pagerState) {
+        snapshotFlow {
+            if (!isScrubbingGroupPill && !pagerState.isScrollInProgress &&
+                abs(pagerState.currentPageOffsetFraction) < 0.001f
+            ) pagerState.settledPage else null
+        }.drop(1).filterNotNull().collect { page ->
+            val group = state.tabGroups.getOrNull(page)
+            if (group != null && group.id != state.activeGroupId) state.selectGroup(group.id)
         }
     }
 
     var contextCardTab by remember { mutableStateOf<BrowserTab?>(null) }
+    var contextCardLift by remember { mutableStateOf<OverviewCardLift?>(null) }
+    var overviewOrigin by remember { mutableStateOf(Offset.Zero) }
     var cardMenuSession by remember { mutableIntStateOf(0) }
-    var pressedTabId by remember { mutableStateOf<String?>(null) }
     var liftArmedTabId by remember { mutableStateOf<String?>(null) }
     var draggedTabId by remember { mutableStateOf<String?>(null) }
     var dragOffset by remember { mutableStateOf(Offset.Zero) }
-    var isScrubbingGroupPill by remember { mutableStateOf(false) }
     var isSelectionMode by remember { mutableStateOf(false) }
     val selectedTabIds = remember { mutableStateMapOf<String, Boolean>() }
     val closingTabIds = remember { mutableStateMapOf<String, Boolean>() }
@@ -367,7 +403,6 @@ fun TabOverviewScreen(
                     key = "close_tab",
                     title = "关闭标签页",
                     symbol = LiquidKitSymbol.Close,
-                    startsSection = true,
                     destructive = true,
                 ),
                 LiquidKitMenuItem(
@@ -424,7 +459,6 @@ fun TabOverviewScreen(
             }
             picked.key == "close_tab" -> {
                 closingTabIds[target.id] = true
-                pool.evictTab(target.id)
                 state.closeTab(target.id)
                 contextCardTab = null
             }
@@ -433,7 +467,6 @@ fun TabOverviewScreen(
                     .filter { it.id != target.id }
                     .forEach {
                         closingTabIds[it.id] = true
-                        pool.evictTab(it.id)
                     }
                 state.closeOtherTabsInGroup(target.id)
                 contextCardTab = null
@@ -557,14 +590,27 @@ fun TabOverviewScreen(
             "close_all" -> {
                 state.tabsInGroup(state.activeGroup.id).forEach {
                     closingTabIds[it.id] = true
-                    pool.evictTab(it.id)
                 }
                 state.closeAllTabsInGroup(state.activeGroup.id)
             }
         }
     }
 
+    val closedTabItems by remember(state) {
+        derivedStateOf {
+            recentlyClosedMenuItems(state).ifEmpty {
+                listOf(LiquidKitMenuItem("empty", "没有最近关闭的标签页", enabled = false))
+            }
+        }
+    }
+    val closedTabsMenu = rememberLiquidKitMenuState { item ->
+        if (item.key.startsWith("reopen:")) state.reopenClosedTab(item.key.removePrefix("reopen:"))
+    }
     val isOverviewClosing by remember { derivedStateOf { latestOverviewProgress() < 0.05f } }
+    val animateCardReflow by remember(state) {
+        derivedStateOf { state.isOverviewOpen && latestOverviewProgress() >= 0.99f }
+    }
+    BackHandler(enabled = closedTabsMenu.expanded) { closedTabsMenu.dismiss() }
     BackHandler(enabled = groupsMenuState.expanded) { groupsMenuState.dismiss() }
     BackHandler(enabled = moreMenuState.expanded) { moreMenuState.dismiss() }
     BackHandler(enabled = cardContextMenuState.expanded) {
@@ -573,11 +619,11 @@ fun TabOverviewScreen(
     }
     LaunchedEffect(isOverviewClosing) {
         if (isOverviewClosing) {
+            closedTabsMenu.dismiss()
             cardContextMenuState.dismiss()
             groupsMenuState.dismiss()
             moreMenuState.dismiss()
             contextCardTab = null
-            pressedTabId = null
             liftArmedTabId = null
             draggedTabId = null
             dragOffset = Offset.Zero
@@ -594,7 +640,18 @@ fun TabOverviewScreen(
     val currentGroup by remember(state.tabGroups) {
         derivedStateOf { state.tabGroups.getOrNull(pagerState.currentPage) ?: state.activeGroup }
     }
-    val overviewDark = isDark || currentGroup.isPrivate
+    val addTab = { if (!isScrubbingGroupPill && !pagerState.isScrollInProgress) onCreateNewTab(currentGroup.id) }
+    val addTabTrigger = Modifier.liquidKitMenuTrigger(
+        state = closedTabsMenu,
+        activation = LiquidKitMenuActivation.LongPress,
+        onShortTap = addTab,
+    ).semantics {
+        role = Role.Button
+        contentDescription = "新建标签页"
+        onClick { addTab(); true }
+        onLongClick("最近关闭的标签页") { closedTabsMenu.show(); true }
+    }
+    val overviewDark = isDark
     val rawOverviewColors = liquidKitColors(overviewDark)
     val animatedOverviewInk by animateColorAsState(
         targetValue = rawOverviewColors.ink,
@@ -609,22 +666,23 @@ fun TabOverviewScreen(
     val overviewColors = remember(rawOverviewColors, animatedOverviewInk, animatedOverviewSecondary) {
         rawOverviewColors.copy(ink = animatedOverviewInk, secondary = animatedOverviewSecondary)
     }
-    val overviewDarkFractionProvider: () -> Float = {
-        if (isDark) {
-            1f
-        } else {
-            val groups = state.tabGroups
-            val lastIdx = groups.lastIndex.coerceAtLeast(0)
-            val pos = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
-                .coerceIn(0f, lastIdx.toFloat())
-            val floorIdx = pos.toInt().coerceIn(0, lastIdx)
-            val ceilIdx = (floorIdx + 1).coerceIn(0, lastIdx)
-            val frac = (pos - floorIdx).coerceIn(0f, 1f)
-            val fPriv = if (groups.getOrNull(floorIdx)?.isPrivate == true) 1f else 0f
-            val cPriv = if (groups.getOrNull(ceilIdx)?.isPrivate == true) 1f else 0f
-            lerp(fPriv, cPriv, frac)
-        }
+    val artwork = LocalStartBackground.current.artwork
+    val overviewDarkFractionProvider = remember(isDark) { { if (isDark) 1f else 0f } }
+    val headingInk = if (artwork != null && artwork.wantsLightText(isDark)) Color.White else colors.ink
+    val overviewControls = remember(artwork, isDark) {
+        val base = if (isDark) DarkOverviewControls else LightOverviewControls
+        if (artwork == null) return@remember base
+        val top = artwork.top.compositeOver(base.toolbarButton)
+        val bottom = artwork.bottom.compositeOver(base.button)
+        base.copy(
+            toolbarButton = lerpColor(base.toolbarButton, top, if (isDark) 0.14f else 0.23f),
+            button = lerpColor(base.button, bottom, if (isDark) 0.14f else 0.28f),
+            track = lerpColor(base.track, bottom, if (isDark) 0.18f else 0.36f),
+            selection = lerpColor(base.selection, bottom, if (isDark) 0.12f else 0.08f),
+        )
     }
+    val placeOverview by remember { derivedStateOf { latestOverviewProgress() > 0.002f } }
+    val overviewBackdropVisible by remember { derivedStateOf { latestOverviewProgress() > 0.05f } }
     val overviewBackdropEnabled by remember {
         derivedStateOf {
             latestOverviewProgress() >= 0.96f &&
@@ -638,90 +696,63 @@ fun TabOverviewScreen(
         }
     }
 
-    val darkBackgroundAlpha = {
-        val p = latestOverviewProgress().coerceIn(0f, 1f)
-        val bgP = ((p - 0.02f) / 0.98f).coerceIn(0f, 1f)
-        (bgP * 1.45f).coerceIn(0f, 1f)
-    }
-
-    Box(
+    LiquidKitAnchoredMenuHost(
+        state = closedTabsMenu,
+        items = closedTabItems,
+        backdrop = backdrop,
+        presentation = LiquidKitMenuPresentation.Popup,
         modifier = modifier
             .fillMaxSize()
+            .onGloballyPositioned { overviewOrigin = it.localToRoot(Offset.Zero) }
             .layout { measurable, constraints ->
-                if (latestOverviewProgress() <= 0.002f) {
-                    layout(0, 0) {}
-                } else {
-                    val placeable = measurable.measure(constraints)
-                    layout(placeable.width, placeable.height) {
-                        placeable.placeRelative(0, 0)
-                    }
+                // Measure the lazy viewport while the page is idle. Its first visible frame
+                // can then place existing cards at the requested scroll position.
+                val placeable = measurable.measure(constraints)
+                layout(placeable.width, placeable.height) {
+                    if (placeOverview) placeable.placeRelative(0, 0)
                 }
-            }
-            .graphicsLayer {
-                alpha = darkBackgroundAlpha()
-            }
-            .drawBehind {
-                val darkT = overviewDarkFractionProvider().coerceIn(0f, 1f)
-                val smoothDarkT = darkT * darkT * (3f - 2f * darkT)
-                val topColor = lerpColor(Color(0xFFE7ECF6), Color(0xFF1B191D), smoothDarkT)
-                val midColor = lerpColor(Color(0xFFDFE6F2), Color(0xFF141519), smoothDarkT)
-                val botColor = lerpColor(Color(0xFFD9E1EE), Color(0xFF101318), smoothDarkT)
-                drawRect(Brush.verticalGradient(listOf(topColor, midColor, botColor)))
             },
     ) {
         val navBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        StartPageBackdrop(
+            dark = isDark,
+            blurred = true,
+            modifier = Modifier.fillMaxSize().liquidKitBackdrop(
+                backdrop = overviewBackdrop,
+                enabled = overviewBackdropVisible,
+                scale = 0.5f,
+                frozen = !overviewBackdropEnabled,
+                minRefreshIntervalMillis = 16L,
+            ),
+        )
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    val p = latestOverviewProgress().coerceIn(0f, 1f)
-                    val bgP = ((p - 0.02f) / 0.98f).coerceIn(0f, 1f)
-                    val s = lerp(0.93f, 1.0f, bgP)
-                    scaleX = s
-                    scaleY = s
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        val blurT = 1f - ((p - 0.30f) / 0.70f).coerceIn(0f, 1f)
-                        val blurPx = if (p < 0.992f && blurT > 0.01f) {
-                            Math.pow(blurT.toDouble(), 1.25).toFloat() * with(density) { 36.dp.toPx() }
-                        } else {
-                            0f
+            modifier = Modifier.fillMaxSize()
+                .spreadToOpenTab(state.activeGroupId, cardAt = { point ->
+                    if (!state.isOverviewOpen || latestOverviewProgress() < 0.994f || isSelectionMode ||
+                        draggedTabId != null || contextCardTab != null || pagerState.isScrollInProgress ||
+                        groupsMenuState.expanded || closedTabsMenu.expanded) null
+                    else {
+                        val rootPoint = point + overviewOrigin
+                        val tab = state.tabsInGroup(state.activeGroupId, includeSearchFilter = true).firstOrNull {
+                            closingTabIds[it.id] != true && cardBoundsMap[it.id]?.contains(rootPoint) == true
                         }
-                        renderEffect = if (blurPx > 0.5f) {
-                            BlurEffect(blurPx, blurPx, TileMode.Clamp)
-                        } else {
-                            null
-                        }
+                        tab?.let { card -> cardBoundsMap[card.id]?.let { card to it.translate(-overviewOrigin) } }
                     }
-                },
+                }, onMove = onCardSpread, onEnd = onCardSpreadEnd)
+                .overviewGridMotion { latestOverviewProgress() },
         ) {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .liquidKitBackdrop(
-                    backdrop = overviewBackdrop,
-                    enabled = latestOverviewProgress() > 0.05f,
-                    scale = 0.5f,
-                    frozen = !overviewBackdropEnabled,
-                    minRefreshIntervalMillis = 16L,
-                ),
-        ) {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
             val isTablet = layoutProfile == BrowserLayoutProfile.TABLET_LANDSCAPE
-            val gridCols = overviewGridCols(layoutProfile, maxWidth.value, maxHeight.value)
-            val cardAspectRatio = overviewCardAspectRatio(layoutProfile, maxWidth.value, maxHeight.value)
-            val gridTopPad = topSafeDp + when {
-                isTablet -> 72.dp
-                layoutProfile == BrowserLayoutProfile.PHONE_LANDSCAPE -> 58.dp
-                else -> 70.dp
-            }
-            val gridBottomPad = when {
-                isTablet && !state.isOverviewSearchActive && !isSelectionMode -> 36.dp
-                layoutProfile == BrowserLayoutProfile.PHONE_LANDSCAPE -> 88.dp
-                else -> 128.dp
-            }
+            val gridCols = gridLayout.columns
+            val cardAspectRatio = gridLayout.aspect
+            val gridTopPad = with(density) { gridLayout.topPadding.toDp() }
+            val gridBottomPad = if (isTablet && (state.isOverviewSearchActive || isSelectionMode)) 128.dp
+                else with(density) { gridLayout.bottomPadding.toDp() }
 
             HorizontalPager(
                 state = pagerState,
                 beyondViewportPageCount = 1,
+                key = { state.tabGroups.getOrNull(it)?.id ?: it },
                 flingBehavior = PagerDefaults.flingBehavior(
                     state = pagerState,
                     pagerSnapDistance = PagerSnapDistance.atMost(1),
@@ -735,493 +766,431 @@ fun TabOverviewScreen(
                 val (pinnedTabs, regularTabs) = remember(allGroupTabs) {
                     allGroupTabs.partition { it.isPinned }
                 }
+                val single = gridLayout.singleCard(regularTabs.size, pinnedTabs.size)
                 val latestRegularTabs by rememberUpdatedState(regularTabs)
                 val latestOnSelectTab by rememberUpdatedState(onSelectTab)
                 val latestIsSelectionMode by rememberUpdatedState(isSelectionMode)
 
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(gridCols),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = gridTopPad, bottom = gridBottomPad),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                if (!group.isDefault) {
-                    item(key = "header_${group.id}", span = { GridItemSpan(maxLineSpan) }) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.padding(bottom = 2.dp),
-                        ) {
-                            if (group.isPrivate) {
-                                SafariPrivateMaskIcon(color = Color.White, modifier = Modifier.size(22.dp))
-                            }
-                            BasicText(
-                                text = group.name,
-                                style = TextStyle(
-                                    color = if (group.isPrivate) Color.White else colors.ink,
-                                    fontSize = 26.sp,
-                                    fontWeight = FontWeight.Bold,
-                                ),
-                            )
-                        }
+                val dismissingCards = remember(group.id) { mutableStateListOf<DismissingTabCard>() }
+                val pageCoords = remember(group.id) { arrayOfNulls<LayoutCoordinates>(1) }
+
+                fun recordBounds(id: String, coords: LayoutCoordinates, settled: Boolean): Rect {
+                    val corner = Offset(coords.size.width.toFloat(), coords.size.height.toFloat())
+                    val rootRect = Rect(coords.localToRoot(Offset.Zero), coords.localToRoot(corner))
+                    val page = pageCoords[0]
+                    if (settled && page != null && page.isAttached && pagerState.currentPage == pageIndex && !pagerState.isScrollInProgress) {
+                        // Remove the animated scale of the overview. The flying page lands in this unscaled slot.
+                        viewport.measured(id, Rect(page.localPositionOf(coords, Offset.Zero), page.localPositionOf(coords, corner)))
+                        if (latestOverviewProgress() >= 0.98f) cardBoundsMap[id] = rootRect
                     }
+                    return rootRect
                 }
 
-                if (pinnedTabs.isNotEmpty()) {
-                    item(key = "pinned_${group.id}", span = { GridItemSpan(maxLineSpan) }) {
-                        LazyRow(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            items(pinnedTabs, key = { "pin_${it.id}" }) { pinned ->
-                                LiquidKitGlassSurface(
-                                    backdrop = overviewBackdrop,
-                                    shape = RoundedCornerShape(18.dp),
-                                    interactive = true,
-                                    onClick = {
-                                        if (latestOverviewProgress() >= 0.15f) {
-                                            latestOnSelectTab(pinned)
-                                        }
-                                    },
+                Box(Modifier.fillMaxSize().onGloballyPositioned { pageCoords[0] = it }, contentAlignment = AbsoluteAlignment.TopLeft) {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(gridCols),
+                        state = viewport.grid(state, group.id, gridLayout),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = gridTopPad, bottom = gridBottomPad),
+                        horizontalArrangement = Arrangement.spacedBy(gridLayout.gapX.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        if (!group.isDefault) {
+                            item(key = "header_${group.id}", span = { GridItemSpan(maxLineSpan) }) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.padding(bottom = 2.dp),
                                 ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(18.dp)
-                                                .clip(CircleShape)
-                                                .background(Color(pinned.accentColorArgb)),
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            val pinIcon = state.favicons[pinned.id]
-                                            if (pinIcon != null) {
-                                                Image(
-                                                    bitmap = pinIcon,
-                                                    contentDescription = null,
-                                                    contentScale = ContentScale.Crop,
-                                                    modifier = Modifier.fillMaxSize(),
-                                                )
-                                            } else {
-                                                BasicText(
-                                                    text = pinned.title.take(1).uppercase(),
-                                                    style = TextStyle(color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold),
-                                                )
-                                            }
-                                        }
-                                        BasicText(
-                                            text = pinned.title,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            style = TextStyle(color = colors.ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
-                                        )
+                                    if (group.isPrivate) {
+                                        SafariPrivateMaskIcon(color = headingInk, modifier = Modifier.size(22.dp))
                                     }
+                                    BasicText(
+                                        text = group.name,
+                                        style = TextStyle(
+                                            color = headingInk,
+                                            fontSize = 26.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        ),
+                                    )
                                 }
                             }
                         }
-                    }
-                }
 
-                items(
-                    items = regularTabs,
-                    key = { it.id },
-                ) { tab ->
-                    DisposableEffect(tab.id) {
-                        onDispose {
-                            closingTabIds.remove(tab.id)
-                            selectedTabIds.remove(tab.id)
-                        }
-                    }
-
-                    val isDraggingThis = draggedTabId == tab.id
-                    val isLiftArmed = liftArmedTabId == tab.id
-                    val isPressedThis = pressedTabId == tab.id
-                    val isActive = tab.id == state.activeTabIdByGroup[group.id]
-                    val isSelectedInMode = isSelectionMode && selectedTabIds[tab.id] == true
-                    val swipeCloseOffset = remember(tab.id) { Animatable(0f) }
-                    var swipeAnimJob by remember(tab.id) { mutableStateOf<Job?>(null) }
-                    var isLiveSwiping by remember(tab.id) { mutableStateOf(false) }
-                    var liveSwipeX by remember(tab.id) { mutableFloatStateOf(0f) }
-                    val cardWidthPxRef = remember(tab.id) { FloatArray(1) }
-                    val preTransformCoordsRef = remember(tab.id) { arrayOfNulls<LayoutCoordinates>(1) }
-                    val previewBoundsRef = remember(tab.id) { arrayOfNulls<Rect>(1) }
-                    val targetScale = when {
-                        isDraggingThis -> 1.07f
-                        isLiftArmed -> 1.04f
-                        isPressedThis -> 0.97f
-                        else -> 1f
-                    }
-                    val cardScale by animateFloatAsState(
-                        targetValue = targetScale,
-                        animationSpec = spring(dampingRatio = 0.78f, stiffness = 520f),
-                        label = "TabCardScale",
-                    )
-
-                    Box(
-                        modifier = Modifier
-                            .animateItem(
-                                placementSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
+                        itemsIndexed(
+                            items = pinnedTabs,
+                            key = { _, tab -> tab.id },
+                            span = { index, _ ->
+                                GridItemSpan(if (index == pinnedTabs.lastIndex) maxLineSpan - index % maxLineSpan else 1)
+                            },
+                        ) { index, pinned ->
+                            val selected = isSelectionMode && selectedTabIds[pinned.id] == true
+                            DisposableEffect(pinned.id) { onDispose { cardBoundsMap.remove(pinned.id) } }
+                            OverviewPinnedTab(
+                                tab = pinned, favicon = state.favicons[pinned.id], dark = isDark,
+                                selected = selected, selectionMode = isSelectionMode,
+                                onUnpin = { state.togglePinTab(pinned.id) }, onClose = { state.closeTab(pinned.id) },
+                                modifier = Modifier.animateItem().wrapContentWidth(Alignment.Start)
+                                    .width(with(density) { gridLayout.cardWidth(index % gridCols, false).toDp() })
+                                    .onGloballyPositioned { recordBounds(pinned.id, it, true) }
+                                    .graphicsLayer { alpha = if (latestHiddenCardTabId() == pinned.id) 0f else 1f },
+                                onSelect = {
+                                    if (isSelectionMode) {
+                                        if (selected) selectedTabIds.remove(pinned.id) else selectedTabIds[pinned.id] = true
+                                    } else latestOnSelectTab(pinned)
+                                },
                             )
-                            .zIndex(if (isDraggingThis || isLiftArmed) 12f else 0f)
-                            .onGloballyPositioned { coords ->
-                                preTransformCoordsRef[0] = coords
-                                cardWidthPxRef[0] = coords.size.width.toFloat()
+                        }
+
+                        itemsIndexed(
+                            items = regularTabs,
+                            span = if (single) ({ _, _ -> GridItemSpan(maxLineSpan) }) else null,
+                            key = { _, tab -> tab.id },
+                        ) { index, tab ->
+                            DisposableEffect(tab.id) {
+                                onDispose {
+                                    closingTabIds.remove(tab.id)
+                                    cardBoundsMap.remove(tab.id)
+                                }
                             }
-                            .pointerInput(tab.id, group.id) {
-                                val preHoldSlop = maxOf(viewConfiguration.touchSlop * 1.1f, with(density) { 10.dp.toPx() })
-                                val swipeCloseSlop = minOf(viewConfiguration.touchSlop * 0.65f, with(density) { 6.dp.toPx() })
-                                val liftReorderDragPx = with(density) { 10.dp.toPx() }
-                                val menuEscapeDragPx = with(density) { 28.dp.toPx() }
-                                val closeHitPx = with(density) { 40.dp.toPx() }
-                                awaitEachGesture {
-                                    val down = awaitFirstDown(requireUnconsumed = false)
-                                    if (closingTabIds[tab.id] == true) return@awaitEachGesture
-                                    val selectionActive = latestIsSelectionMode
-                                    val inCloseBtn = !selectionActive && down.position.x > size.width - closeHitPx && down.position.y < closeHitPx
-                                    val resumingSpringBack = !selectionActive &&
-                                        !inCloseBtn &&
-                                        (abs(swipeCloseOffset.value) > 1.5f || swipeCloseOffset.isRunning)
 
-                                    if (!inCloseBtn) {
-                                        pressedTabId = tab.id
-                                    }
-
-                                    fun toRootPos(local: Offset): Offset {
-                                        val c = preTransformCoordsRef[0]
-                                        return if (c != null && c.isAttached) c.localToRoot(local) else local
-                                    }
-
-                                    var prevRootPos = toRootPos(down.position)
-                                    val vt = VelocityTracker()
-                                    vt.addPosition(down.uptimeMillis, prevRootPos)
-                                    var totalDx = 0f
-                                    var totalDy = 0f
-                                    var swipeTrackX = 0f
-                                    var liftTravel = 0f
-                                    var menuTravel = 0f
-                                    var lastSwapAtMs = 0L
-                                    var mode = 0 // 0=undecided, 1=scrollYield, 2=liftArmed(240..480ms), 3=swipeLeftClose, 4=contextMenuOpen(>=480ms), 5=draggingReorder
-
-                                    if (resumingSpringBack) {
-                                        swipeAnimJob?.cancel()
-                                        swipeTrackX = swipeCloseOffset.value.coerceAtMost(0f)
-                                        liveSwipeX = swipeTrackX
-                                        isLiveSwiping = true
-                                        pressedTabId = null
-                                        mode = 3
-                                        down.consume()
-                                    }
-
-                                    val holdJob = if (!inCloseBtn && !selectionActive && !resumingSpringBack) {
-                                        scope.launch {
-                                            delay(240L)
-                                            if (mode == 0) {
-                                                mode = 2
-                                                pressedTabId = null
-                                                liftArmedTabId = tab.id
-                                                liftTravel = 0f
-                                                triggerHaptic(LiquidKitHaptic.SelectionTick)
-                                            }
-                                            delay(240L)
-                                            if (mode == 2) {
-                                                mode = 4
-                                                liftArmedTabId = null
-                                                menuTravel = 0f
-                                                triggerHaptic(LiquidKitHaptic.LongPressLift)
-                                                contextCardTab = tab
-                                                cardMenuSession += 1
-                                                cardContextMenuState.show()
-                                            }
+                            val singleFraction by animateFloatAsState(
+                                if (single) 1f else 0f,
+                                if (animateCardReflow) spring(0.87f, 300f) else snap(),
+                                label = "SingleTabWidth",
+                            )
+                            val isDraggingThis = draggedTabId == tab.id
+                            val isLiftArmed = liftArmedTabId == tab.id
+                            val isActive = tab.id == state.activeTabIdByGroup[group.id]
+                            val isSelectedInMode = isSelectionMode && selectedTabIds[tab.id] == true
+                            val latestTab by rememberUpdatedState(tab)
+                            val itemScope = rememberCoroutineScope()
+                            val swipe = remember(tab.id, itemScope) { TabCardSwipe(itemScope) }
+                            val preTransformCoordsRef = remember(tab.id) { arrayOfNulls<LayoutCoordinates>(1) }
+                            val touchCoordsRef = remember(tab.id) { arrayOfNulls<LayoutCoordinates>(1) }
+                            val previewBoundsRef = remember(tab.id) { arrayOfNulls<Rect>(1) }
+                            val targetScale = when {
+                                swipe.dragging -> SwipeLiftScale
+                                isDraggingThis -> 1.07f
+                                isLiftArmed -> 1.06f
+                                else -> 1f
+                            }
+                            val cardScale by animateFloatAsState(
+                                targetValue = targetScale,
+                                animationSpec = when {
+                                    swipe.returning -> spring(dampingRatio = 0.98f, stiffness = 180f)
+                                    isLiftArmed && !isDraggingThis -> spring(dampingRatio = 0.92f, stiffness = 170f)
+                                    else -> spring(dampingRatio = 0.78f, stiffness = 460f)
+                                },
+                                label = "TabCardScale",
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .animateItem(
+                                        fadeOutSpec = if (swipe.dragging || swipe.returning) null else spring(stiffness = 400f),
+                                        placementSpec = spring(dampingRatio = 0.87f, stiffness = 300f),
+                                    )
+                                    .layout { measurable, constraints ->
+                                        val fraction = singleFraction
+                                        val width = lerp(gridLayout.cardWidth(index % gridCols, false), gridLayout.cardWidth(0, true), fraction).roundToInt()
+                                        val card = measurable.measure(constraints.copy(minWidth = width, maxWidth = width))
+                                        layout(constraints.maxWidth, card.height) {
+                                            card.placeRelative((gridLayout.singleInset * fraction).roundToInt(), 0)
                                         }
-                                    } else {
-                                        null
                                     }
+                                    .zIndex(if (isDraggingThis || isLiftArmed || swipe.dragging || swipe.returning) 12f else 0f)
+                                    .onGloballyPositioned { preTransformCoordsRef[0] = it },
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .graphicsLayer {
+                                            val dragDelta = if (isDraggingThis) dragOffset else Offset.Zero
+                                            translationX = swipe.offset + dragDelta.x
+                                            translationY = dragDelta.y
+                                            scaleX = cardScale
+                                            scaleY = cardScale
+                                            alpha = if (latestContextCardTab?.id == tab.id) 0f else 1f
+                                        }
+                                        .onGloballyPositioned { touchCoordsRef[0] = it }
+                                        .pointerInput(tab.id, group.id, cardAspectRatio) {
+                                            val preHoldSlop = maxOf(viewConfiguration.touchSlop * 1.1f, with(density) { 10.dp.toPx() })
+                                            val swipeCloseSlop = minOf(viewConfiguration.touchSlop * 0.65f, with(density) { 6.dp.toPx() })
+                                            val liftReorderDragPx = with(density) { 10.dp.toPx() }
+                                            val menuEscapeDragPx = with(density) { 28.dp.toPx() }
+                                            val closeHitPx = with(density) { 46.dp.toPx() }
+                                            awaitEachGesture {
+                                                val down = awaitFirstDown(requireUnconsumed = false)
+                                                if (closingTabIds[tab.id] == true) return@awaitEachGesture
+                                                val selectionActive = latestIsSelectionMode
+                                                val inCloseBtn = !selectionActive && down.position.x > size.width - closeHitPx && down.position.y < closeHitPx
+                                                val resumingSpringBack = !selectionActive && !inCloseBtn && swipe.returning
 
-                                    var handledRelease = false
-                                    try {
-                                        while (true) {
-                                            val ev = awaitPointerEvent(PointerEventPass.Initial)
-                                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                            val curRootPos = toRootPos(ch.position)
-                                            val delta = curRootPos - prevRootPos
-                                            prevRootPos = curRootPos
-                                            if (!ch.pressed) {
-                                                holdJob?.cancel()
-                                                pressedTabId = null
-                                                liftArmedTabId = null
-                                                val vel = vt.calculateVelocity()
-                                                when (mode) {
-                                                    0 -> if (!inCloseBtn && latestOverviewProgress() >= 0.15f) {
-                                                        if (selectionActive) {
-                                                            if (selectedTabIds[tab.id] == true) {
-                                                                selectedTabIds.remove(tab.id)
-                                                            } else {
-                                                                selectedTabIds[tab.id] = true
-                                                            }
-                                                            triggerHaptic(LiquidKitHaptic.SelectionTick)
-                                                        } else {
-                                                            previewBoundsRef[0]?.let {
-                                                                cardBoundsMap[tab.id] = it
-                                                            }
-                                                            latestOnSelectTab(tab)
+                                                fun toRootPos(local: Offset): Offset {
+                                                    val c = touchCoordsRef[0]
+                                                    return if (c != null && c.isAttached) c.localToRoot(local) else local
+                                                }
+
+                                                var prevRootPos = toRootPos(down.position)
+                                                val vt = VelocityTracker()
+                                                vt.addPointerInputChange(down)
+                                                var lastMotionAt = down.uptimeMillis
+                                                var totalDx = 0f
+                                                var totalDy = 0f
+                                                var liftTravel = 0f
+                                                var menuTravel = 0f
+                                                var lastSwapAtMs = 0L
+                                                var mode = CardGesture.Pending
+
+                                                if (resumingSpringBack) {
+                                                    swipe.grab()
+                                                    mode = CardGesture.Swipe
+                                                    down.consume()
+                                                }
+
+                                                val holdJob = if (!inCloseBtn && !selectionActive && !resumingSpringBack) {
+                                                    scope.launch {
+                                                        delay(65L)
+                                                        if (mode == CardGesture.Pending) {
+                                                            liftArmedTabId = tab.id
                                                         }
-                                                    }
-                                                    2 -> ch.consume()
-                                                    4 -> ch.consume()
-                                                    5 -> ch.consume()
-                                                    3 -> {
-                                                        ch.consume()
-                                                        val releaseX = liveSwipeX
-                                                        val cw = cardWidthPxRef[0].coerceAtLeast(with(density) { 160.dp.toPx() })
-                                                        val shouldClose = (releaseX < -cw * 0.36f && vel.x <= 240f) ||
-                                                            (vel.x < -480f && releaseX < -cw * 0.10f)
-                                                        if (shouldClose) {
-                                                            closingTabIds[tab.id] = true
-                                                            triggerHaptic(LiquidKitHaptic.ImpactMedium)
-                                                            swipeAnimJob?.cancel()
-                                                            swipeAnimJob = scope.launch {
-                                                                try {
-                                                                    swipeCloseOffset.snapTo(releaseX)
-                                                                    isLiveSwiping = false
-                                                                    val targetOut = -cw * 1.35f
-                                                                    val dist = (releaseX - targetOut).coerceAtLeast(1f)
-                                                                    val dur = ((dist / maxOf(abs(vel.x), 1600f)) * 1000f)
-                                                                        .roundToInt()
-                                                                        .coerceIn(70, 155)
-                                                                    swipeCloseOffset.animateTo(
-                                                                        targetOut,
-                                                                        tween(dur, easing = FastOutLinearInEasing),
-                                                                    )
-                                                                    pool.evictTab(tab.id)
-                                                                    state.closeTab(tab.id)
-                                                                } catch (e: kotlinx.coroutines.CancellationException) {
-                                                                    closingTabIds.remove(tab.id)
-                                                                    throw e
-                                                                }
-                                                            }
-                                                        } else {
-                                                            swipeAnimJob?.cancel()
-                                                            swipeAnimJob = scope.launch {
-                                                                swipeCloseOffset.snapTo(releaseX)
-                                                                isLiveSwiping = false
-                                                                swipeCloseOffset.animateTo(
-                                                                    0f,
-                                                                    spring(dampingRatio = 0.80f, stiffness = 540f),
-                                                                    initialVelocity = vel.x.coerceIn(-2500f, 3500f),
+                                                        delay(155L)
+                                                        if (mode == CardGesture.Pending) {
+                                                            mode = CardGesture.Lift
+                                                            liftTravel = 0f
+                                                            triggerHaptic(LiquidKitHaptic.SelectionTick)
+                                                        }
+                                                        delay(180L)
+                                                        if (mode == CardGesture.Lift) {
+                                                            mode = CardGesture.Menu
+                                                            liftArmedTabId = null
+                                                            menuTravel = 0f
+                                                            triggerHaptic(LiquidKitHaptic.LongPressLift)
+                                                            contextCardLift = preTransformCoordsRef[0]?.takeIf { it.isAttached }?.let {
+                                                                val bottomRight = Offset(it.size.width.toFloat(), it.size.height.toFloat())
+                                                                OverviewCardLift(
+                                                                    Rect(it.localToRoot(Offset.Zero), it.localToRoot(bottomRight)),
+                                                                    cardScale, cardAspectRatio,
                                                                 )
                                                             }
+                                                            contextCardTab = tab
+                                                            cardMenuSession += 1
+                                                            cardContextMenuState.show()
                                                         }
                                                     }
+                                                } else {
+                                                    null
                                                 }
-                                                handledRelease = true
-                                                break
-                                            }
-                                            vt.addPosition(ch.uptimeMillis, curRootPos)
-                                            totalDx += delta.x
-                                            totalDy += delta.y
-                                            when (mode) {
-                                                0 -> {
-                                                    if (!selectionActive && totalDx < -swipeCloseSlop && abs(totalDx) > abs(totalDy) * 0.90f) {
-                                                        holdJob?.cancel()
-                                                        swipeAnimJob?.cancel()
-                                                        pressedTabId = null
-                                                        mode = 3
-                                                        ch.consume()
-                                                        swipeTrackX = totalDx.coerceAtMost(0f)
-                                                        liveSwipeX = swipeTrackX
-                                                        isLiveSwiping = true
-                                                    } else if (totalDx > preHoldSlop || (abs(totalDy) > preHoldSlop && abs(totalDy) > abs(totalDx) * 1.15f)) {
-                                                        holdJob?.cancel()
-                                                        pressedTabId = null
-                                                        mode = 1
-                                                        break
-                                                    }
-                                                }
-                                                3 -> {
-                                                    ch.consume()
-                                                    if (delta.x != 0f) {
-                                                        swipeTrackX = (swipeTrackX + delta.x).coerceAtMost(0f)
-                                                        liveSwipeX = swipeTrackX
-                                                    }
-                                                }
-                                                2 -> {
-                                                    ch.consume()
-                                                    if (delta != Offset.Zero) {
-                                                        liftTravel += delta.getDistance()
-                                                        if (liftTravel >= liftReorderDragPx) {
+
+                                                var handledRelease = false
+                                                try {
+                                                    while (true) {
+                                                        val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                                        if (ev.changes.any { it.id != down.id && it.pressed } ||
+                                                            (ch.isConsumed && (!ch.pressed || mode == CardGesture.Pending || mode == CardGesture.TapCandidate))) break
+                                                        val curRootPos = toRootPos(ch.position)
+                                                        val delta = curRootPos - prevRootPos
+                                                        prevRootPos = curRootPos
+                                                        vt.addPointerInputChange(ch)
+                                                        if (abs(delta.x) >= 0.5f) lastMotionAt = ch.uptimeMillis
+                                                        totalDx += delta.x
+                                                        totalDy += delta.y
+                                                        val pending = mode == CardGesture.Pending || mode == CardGesture.TapCandidate
+                                                        if (pending && !selectionActive && totalDx < -14.dp.toPx() && abs(totalDx) > abs(totalDy) * 0.90f) {
                                                             holdJob?.cancel()
                                                             liftArmedTabId = null
-                                                            draggedTabId = tab.id
-                                                            dragOffset += delta
-                                                            mode = 5
+                                                            mode = CardGesture.Swipe
+                                                            swipe.grab()
                                                         }
-                                                    }
-                                                }
-                                                4 -> {
-                                                    ch.consume()
-                                                    if (delta != Offset.Zero) {
-                                                        menuTravel += delta.getDistance()
-                                                        if (menuTravel >= menuEscapeDragPx) {
-                                                            cardContextMenuState.dismiss()
-                                                            contextCardTab = null
-                                                            draggedTabId = tab.id
-                                                            dragOffset += delta
-                                                            mode = 5
-                                                        }
-                                                    }
-                                                }
-                                                5 -> {
-                                                    ch.consume()
-                                                    if (delta != Offset.Zero) {
-                                                        dragOffset += delta
-                                                        val nowMs = SystemClock.uptimeMillis()
-                                                        if (nowMs - lastSwapAtMs >= 160L) {
-                                                            val currentBounds = cardBoundsMap[tab.id]
-                                                            if (currentBounds != null) {
-                                                                val draggedCenter = currentBounds.center + dragOffset
-                                                                val targetEntry = cardBoundsMap.entries.firstOrNull { (otherId, rect) ->
-                                                                    otherId != tab.id &&
-                                                                        closingTabIds[otherId] != true &&
-                                                                        latestRegularTabs.any { it.id == otherId } &&
-                                                                        rect.deflate(rect.width * 0.15f).contains(draggedCenter)
+                                                        if (mode == CardGesture.Swipe) swipe.move(totalDx)
+                                                        if (!ch.pressed) {
+                                                            holdJob?.cancel()
+                                                            liftArmedTabId = null
+                                                            when (mode) {
+                                                                CardGesture.Pending, CardGesture.TapCandidate -> if (!inCloseBtn && latestOverviewProgress() >= 0.15f) {
+                                                                    if (selectionActive) {
+                                                                        if (selectedTabIds[tab.id] == true) {
+                                                                            selectedTabIds.remove(tab.id)
+                                                                        } else {
+                                                                            selectedTabIds[tab.id] = true
+                                                                        }
+                                                                        triggerHaptic(LiquidKitHaptic.SelectionTick)
+                                                                    } else {
+                                                                        previewBoundsRef[0]?.let {
+                                                                            cardBoundsMap[tab.id] = it
+                                                                        }
+                                                                        latestOnSelectTab(tab)
+                                                                    }
                                                                 }
-                                                                if (targetEntry != null) {
-                                                                    val targetBounds = targetEntry.value
-                                                                    lastSwapAtMs = nowMs
-                                                                    state.reorderTabsInGroup(group.id, tab.id, targetEntry.key)
-                                                                    dragOffset -= (targetBounds.center - currentBounds.center)
-                                                                    cardBoundsMap[tab.id] = targetBounds
-                                                                    cardBoundsMap[targetEntry.key] = currentBounds
-                                                                    triggerHaptic(LiquidKitHaptic.SelectionTick)
+                                                                CardGesture.Lift, CardGesture.Menu, CardGesture.Reorder -> ch.consume()
+                                                                CardGesture.Swipe -> {
+                                                                    ch.consume()
+                                                                    val velocity = tabCardReleaseVelocity(
+                                                                        vt.calculateVelocity().x, totalDx,
+                                                                        ch.uptimeMillis - down.uptimeMillis, ch.uptimeMillis - lastMotionAt,
+                                                                    ).coerceIn(-4000.dp.toPx(), 4000.dp.toPx())
+                                                                    if (tabCardShouldDismiss(swipe.offset, size.width.toFloat(), velocity, density.density)) {
+                                                                        val slot = preTransformCoordsRef[0]
+                                                                        val page = pageCoords[0]
+                                                                        if (slot != null && slot.isAttached && page != null && page.isAttached) {
+                                                                            dismissingCards.add(
+                                                                                DismissingTabCard(
+                                                                                    latestTab, state.thumbnails[tab.id], state.favicons[tab.id],
+                                                                                    state.activeTabIdByGroup[group.id] == tab.id,
+                                                                                    page.localPositionOf(slot, Offset.Zero), slot.size.width,
+                                                                                    swipe.offset, velocity, cardScale,
+                                                                                ),
+                                                                            )
+                                                                        }
+                                                                        closingTabIds[tab.id] = true
+                                                                        triggerHaptic(LiquidKitHaptic.ImpactMedium)
+                                                                        state.closeTab(tab.id)
+                                                                    } else {
+                                                                        swipe.returnToRest(velocity)
+                                                                    }
+                                                                }
+                                                            }
+                                                            handledRelease = true
+                                                            break
+                                                        }
+                                                        when (mode) {
+                                                            CardGesture.Pending, CardGesture.TapCandidate -> {
+                                                                if (!selectionActive && totalDx < -swipeCloseSlop && abs(totalDx) > abs(totalDy) * 0.90f) {
+                                                                    holdJob?.cancel()
+                                                                    if (liftArmedTabId == tab.id) liftArmedTabId = null
+                                                                    ch.consume()
+                                                                    mode = CardGesture.TapCandidate
+                                                                } else if (totalDx > preHoldSlop || (abs(totalDy) > preHoldSlop && abs(totalDy) > abs(totalDx) * 1.15f)) {
+                                                                    holdJob?.cancel()
+                                                                    if (liftArmedTabId == tab.id) liftArmedTabId = null
+                                                                    break
+                                                                }
+                                                            }
+                                                            CardGesture.Swipe -> ch.consume()
+                                                            CardGesture.Lift -> {
+                                                                ch.consume()
+                                                                if (delta != Offset.Zero) {
+                                                                    liftTravel += delta.getDistance()
+                                                                    if (liftTravel >= liftReorderDragPx) {
+                                                                        holdJob?.cancel()
+                                                                        liftArmedTabId = null
+                                                                        draggedTabId = tab.id
+                                                                        dragOffset += delta
+                                                                        mode = CardGesture.Reorder
+                                                                    }
+                                                                }
+                                                            }
+                                                            CardGesture.Menu -> {
+                                                                ch.consume()
+                                                                if (delta != Offset.Zero) {
+                                                                    menuTravel += delta.getDistance()
+                                                                    if (menuTravel >= menuEscapeDragPx) {
+                                                                        cardContextMenuState.dismiss()
+                                                                        contextCardTab = null
+                                                                        draggedTabId = tab.id
+                                                                        dragOffset += delta
+                                                                        mode = CardGesture.Reorder
+                                                                    }
+                                                                }
+                                                            }
+                                                            CardGesture.Reorder -> {
+                                                                ch.consume()
+                                                                if (delta != Offset.Zero) {
+                                                                    dragOffset += delta
+                                                                    val nowMs = SystemClock.uptimeMillis()
+                                                                    if (nowMs - lastSwapAtMs >= 160L) {
+                                                                        val currentBounds = cardBoundsMap[tab.id]
+                                                                        if (currentBounds != null) {
+                                                                            val draggedCenter = currentBounds.center + dragOffset
+                                                                            val targetEntry = cardBoundsMap.entries.firstOrNull { (otherId, rect) ->
+                                                                                otherId != tab.id &&
+                                                                                    closingTabIds[otherId] != true &&
+                                                                                    latestRegularTabs.any { it.id == otherId } &&
+                                                                                    rect.deflate(rect.width * 0.15f).contains(draggedCenter)
+                                                                            }
+                                                                            if (targetEntry != null) {
+                                                                                val targetBounds = targetEntry.value
+                                                                                lastSwapAtMs = nowMs
+                                                                                state.reorderTabsInGroup(group.id, tab.id, targetEntry.key)
+                                                                                dragOffset -= (targetBounds.center - currentBounds.center)
+                                                                                cardBoundsMap[tab.id] = targetBounds
+                                                                                cardBoundsMap[targetEntry.key] = currentBounds
+                                                                                triggerHaptic(LiquidKitHaptic.SelectionTick)
+                                                                            }
+                                                                        }
+                                                                    }
                                                                 }
                                                             }
                                                         }
                                                     }
+                                                } finally {
+                                                    holdJob?.cancel()
+                                                    if (mode == CardGesture.Swipe && !handledRelease) swipe.returnToRest(0f)
+                                                    liftArmedTabId = null
+                                                    if (draggedTabId == tab.id) {
+                                                        draggedTabId = null
+                                                        dragOffset = Offset.Zero
+                                                    }
                                                 }
                                             }
-                                        }
-                                    } finally {
-                                        holdJob?.cancel()
-                                        if (mode == 3 && !handledRelease && isLiveSwiping) {
-                                            val curX = liveSwipeX
-                                            swipeAnimJob?.cancel()
-                                            swipeAnimJob = scope.launch {
-                                                swipeCloseOffset.snapTo(curX)
-                                                isLiveSwiping = false
-                                                swipeCloseOffset.animateTo(0f, spring(0.80f, 540f))
-                                            }
-                                        }
-                                        liftArmedTabId = null
-                                        if (draggedTabId == tab.id) {
-                                            draggedTabId = null
-                                            dragOffset = Offset.Zero
-                                        }
-                                        if (pressedTabId == tab.id) {
-                                            pressedTabId = null
-                                        }
-                                    }
-                                }
-                            },
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .graphicsLayer {
-                                    val tx = if (isLiveSwiping) liveSwipeX else swipeCloseOffset.value
-                                    val dragDelta = if (isDraggingThis) dragOffset else Offset.Zero
-                                    translationX = tx + dragDelta.x
-                                    translationY = dragDelta.y
-                                    scaleX = cardScale
-                                    scaleY = cardScale
-                                    val cwDenom = cardWidthPxRef[0].coerceAtLeast(1f) * 0.9f
-                                    val swipeFade = 1f - (abs(tx) / cwDenom).coerceIn(0f, 0.88f)
-                                    alpha = if (latestContextCardTab?.id == tab.id) 0f else swipeFade
-                                },
-                        ) {
-                            OverviewTabCard(
-                                tab = tab,
-                                thumbnail = state.thumbnails[tab.id],
-                                favicon = state.favicons[tab.id],
-                                favorites = state.favorites,
-                                isActive = isActive,
-                                isDragged = isDraggingThis,
-                                isPrivateGroup = group.isPrivate,
-                                isDark = isDark || group.isPrivate,
-                                aspectRatio = cardAspectRatio,
-                                isSelectionMode = isSelectionMode,
-                                isSelected = isSelectedInMode,
-                                chromeAlphaProvider = {
-                                    ((latestOverviewProgress() - 0.65f) / 0.35f).coerceIn(0f, 1f)
-                                },
-                                hidePreviewProvider = { tab.id == latestHiddenCardTabId() },
-                                startPagePreview = if (tab.isStartPage) {
-                                    {
-                                        BoxWithConstraints(Modifier.fillMaxSize()) {
-                                            val targetFullW = if (layoutProfile == BrowserLayoutProfile.PHONE_PORTRAIT) 390.dp else 720.dp
-                                            val fullWPx = with(density) { targetFullW.toPx() }.coerceAtLeast(1f)
-                                            val cardWPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
-                                            val cardHPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
-                                            val s = (cardWPx / fullWPx).coerceIn(0.1f, 1.5f)
-                                            val fullHPx = (cardHPx / s).coerceAtLeast(1f)
-                                            Box(
-                                                modifier = Modifier
-                                                    .fillMaxSize()
-                                                    .layout { measurable, constraints ->
-                                                        val rw = fullWPx.roundToInt().coerceAtLeast(1)
-                                                        val rh = fullHPx.roundToInt().coerceAtLeast(1)
-                                                        val p = measurable.measure(androidx.compose.ui.unit.Constraints.fixed(rw, rh))
-                                                        layout(constraints.maxWidth, constraints.maxHeight) {
-                                                            p.placeRelative(0, 0)
-                                                        }
-                                                    }
-                                                    .graphicsLayer {
-                                                        transformOrigin = TransformOrigin(0f, 0f)
-                                                        scaleX = s
-                                                        scaleY = s
-                                                    },
-                                            ) {
-                                                StartPage(
+                                        },
+                                ) {
+                                    OverviewTabCard(
+                                        tab = tab,
+                                        thumbnail = state.thumbnails[tab.id],
+                                        favicon = state.favicons[tab.id],
+                                        favorites = state.favorites,
+                                        isActive = isActive,
+                                        isDragged = isDraggingThis,
+                                        isPrivateGroup = group.isPrivate,
+                                        isDark = isDark,
+                                        aspectRatio = cardAspectRatio,
+                                        isSelectionMode = isSelectionMode,
+                                        isSelected = isSelectedInMode,
+                                        liftFraction = { ((cardScale - 1f) / (SwipeLiftScale - 1f)).coerceIn(0f, 1f) },
+                                        hidePreviewProvider = { tab.id == latestHiddenCardTabId() },
+                                        startPagePreview = if (tab.isStartPage) {
+                                            {
+                                                StartPageCardPreview(
                                                     state = state,
-                                                    onOpenUrl = {},
-                                                    onOpenUrlInNewTab = {},
-                                                    onOpenReadingList = {},
-                                                    onOpenPrivacyReport = {},
-                                                    onOpenSettings = {},
-                                                    layoutProfile = layoutProfile,
-                                                    isPreview = true,
-                                                    isPrivateOverride = group.isPrivate,
+                                                    profile = layoutProfile,
+                                                    isPrivate = group.isPrivate,
+                                                    tabId = tab.id,
+                                                    chromeTopPadding = startPageTopPadding,
+                                                    viewport = Size(gridLayout.width, gridLayout.height),
                                                 )
                                             }
-                                        }
-                                    }
-                                } else {
-                                    null
-                                },
-                                onPreviewPositioned = { rect ->
-                                    previewBoundsRef[0] = rect
-                                    if (latestOverviewProgress() >= 0.98f && !pagerState.isScrollInProgress && !isDraggingThis && closingTabIds[tab.id] != true) {
-                                        cardBoundsMap[tab.id] = rect
-                                    }
-                                },
-                                onClose = {
-                                    if (closingTabIds[tab.id] != true) {
-                                        closingTabIds[tab.id] = true
-                                        pool.evictTab(tab.id)
-                                        state.closeTab(tab.id)
-                                    }
-                                },
-                            )
+                                        } else {
+                                            null
+                                        },
+                                        onPreviewPositioned = { coords ->
+                                            previewBoundsRef[0] = recordBounds(
+                                                tab.id, coords, !isDraggingThis && !swipe.dragging && !swipe.returning && closingTabIds[tab.id] != true,
+                                            )
+                                        },
+                                        onClose = {
+                                            if (closingTabIds[tab.id] != true) {
+                                                closingTabIds[tab.id] = true
+                                                state.closeTab(tab.id)
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    dismissingCards.forEach { card ->
+                        key(card.tab.id) {
+                            DismissingOverviewCard(card, state, gridLayout, group.isPrivate, isDark, startPageTopPadding) {
+                                dismissingCards.remove(card)
+                            }
                         }
                     }
                 }
             }
-        }
-
         }
 
         // Top Progressive Blur Veil keeping status bar & floating buttons legible with zero horizontal cutoff seam
@@ -1247,12 +1216,13 @@ fun TabOverviewScreen(
                     moreMenuState = moreMenuState,
                     moreMenuItems = moreMenuItems,
                     backdrop = overviewBackdrop,
+                    controls = overviewControls,
                     ink = overviewColors.ink,
                     secondary = overviewColors.secondary,
                     accentBlue = accentBlue,
                     isSearchActive = state.isOverviewSearchActive,
                     onToggleSearch = { state.isOverviewSearchActive = !state.isOverviewSearchActive },
-                    onAddTab = { onCreateNewTab(currentGroup.id) },
+                    addTabTrigger = addTabTrigger,
                     onDone = {
                         state.selectGroup(currentGroup.id)
                         onCloseOverview()
@@ -1279,6 +1249,7 @@ fun TabOverviewScreen(
                         LiquidKitIconButton(
                             onClick = { state.isOverviewSearchActive = !state.isOverviewSearchActive },
                             backdrop = overviewBackdrop,
+                            surfaceColor = overviewControls.toolbarButton,
                             size = 44.dp,
                         ) {
                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1299,6 +1270,7 @@ fun TabOverviewScreen(
                             LiquidKitIconButton(
                                 onClick = { if (groupsMenuItems.isNotEmpty()) groupsMenuState.show() },
                                 backdrop = overviewBackdrop,
+                                surfaceColor = overviewControls.toolbarButton,
                                 size = 44.dp,
                                 modifier = Modifier
                                     .liquidKitMenuSource(groupsMenuState, cornerRadius = 22.dp)
@@ -1333,6 +1305,7 @@ fun TabOverviewScreen(
                         LiquidKitIconButton(
                             onClick = { if (moreMenuItems.isNotEmpty()) moreMenuState.show() },
                             backdrop = overviewBackdrop,
+                            surfaceColor = overviewControls.toolbarButton,
                             size = 44.dp,
                             modifier = Modifier
                                 .liquidKitMenuSource(moreMenuState, cornerRadius = 22.dp)
@@ -1390,7 +1363,7 @@ fun TabOverviewScreen(
                     .windowInsetsPadding(
                         WindowInsets.navigationBars.union(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)),
                     )
-                    .padding(horizontal = 16.dp, vertical = barVertPad),
+                    .padding(horizontal = 16.dp, vertical = if (state.isOverviewSearchActive || isSelectionMode) barVertPad else barVertPad - 4.dp),
             ) {
                 if (state.isOverviewSearchActive) {
                     OverviewSearchBar(
@@ -1401,18 +1374,19 @@ fun TabOverviewScreen(
                             state.overviewSearchQuery = ""
                         },
                         backdrop = overviewBackdrop,
+                        controls = overviewControls,
                         ink = overviewColors.ink,
                         secondary = overviewColors.secondary,
                     )
                 } else if (isSelectionMode) {
-                    val selectedIds = selectedTabIds.keys.toList()
+                    val selectedIds = state.tabs.filter { it.groupId == currentGroup.id && selectedTabIds[it.id] == true }.map { it.id }
                     OverviewSelectionBar(
                         selectedCount = selectedIds.size,
                         backdrop = overviewBackdrop,
                         ink = overviewColors.ink,
                         secondary = overviewColors.secondary,
                         accentBlue = accentBlue,
-                        isDarkTheme = overviewDark,
+                        controls = overviewControls,
                         onCopyLinks = {
                             val links = state.tabsInGroup(currentGroup.id)
                                 .filter { selectedTabIds[it.id] == true && it.url.isNotBlank() }
@@ -1429,7 +1403,6 @@ fun TabOverviewScreen(
                         onCloseSelected = {
                             selectedIds.forEach { id ->
                                 closingTabIds[id] = true
-                                pool.evictTab(id)
                                 state.closeTab(id)
                             }
                             isSelectionMode = false
@@ -1449,6 +1422,7 @@ fun TabOverviewScreen(
                         pagerState = pagerState,
                         isExpandedBar = isExpandedBar,
                         backdrop = overviewBackdrop,
+                        controls = overviewControls,
                         ink = overviewColors.ink,
                         secondary = overviewColors.secondary,
                         accentBlue = accentBlue,
@@ -1458,7 +1432,7 @@ fun TabOverviewScreen(
                             isSelectionMode = true
                             selectedTabIds.clear()
                         },
-                        onAddTab = { onCreateNewTab(currentGroup.id) },
+                        addTabTrigger = addTabTrigger,
                         onDone = {
                             state.selectGroup(currentGroup.id)
                             onCloseOverview()
@@ -1470,35 +1444,60 @@ fun TabOverviewScreen(
         }
         } // end full-layer depth-of-field blur Box
 
-        // Real LiquidKit Card Context Menu (authentic refractive Liquid Glass with Move Submenu)
+        // Real LiquidKit Card Context Menu (3-stage choreography: swell -> shift + blur/dim -> staggered menu)
+        val menuTint = if (overviewDark) Color(0xC72B2B2E) else Color(0xBDF8F7FA)
         LiquidKitContextMenuHost(
             state = cardContextMenuState,
             backdrop = overviewBackdrop,
             submenuInk = overviewColors.ink,
-            submenuTint = Color.Unspecified,
+            submenuTint = menuTint,
             modifier = Modifier.fillMaxSize(),
             rootOverlay = { behind ->
                 val target = contextCardTab
                 if (cardContextMenuState.expanded && target != null && cardContextMenuItems.isNotEmpty()) {
-                    val reveal = remember(target.id, cardMenuSession) { Animatable(0f) }
+                    val source = contextCardLift
+                    val cardScale = remember(target.id, cardMenuSession) { Animatable(source?.scale ?: 1f) }
+                    val placement = remember(target.id, cardMenuSession) { Animatable(0f) }
+                    val backdropFocus = { ((placement.value - 0.16f) / 0.84f).coerceIn(0f, 1f) }
                     LaunchedEffect(target.id, cardMenuSession) {
-                        reveal.snapTo(0f)
-                        reveal.animateTo(1f, LiquidKitSpring.swiftUI(0.30f, 0.84f).spec)
+                        coroutineScope {
+                            launch {
+                                cardScale.animateTo(1.03f, spring(dampingRatio = 0.78f, stiffness = 420f))
+                            }
+                            launch {
+                                placement.animateTo(1f, spring(dampingRatio = 0.78f, stiffness = 420f))
+                            }
+                        }
                     }
                     val menuMetrics = liquidKitMenuMetrics()
+                    val cutoutLeft = WindowInsets.displayCutout.getLeft(density, LocalLayoutDirection.current).toFloat()
 
                     BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxSize()
-                            .displayCutoutPadding(),
+                            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)),
                     ) {
+                        val scrimShape = remember { { RectangleShape } }
+                        val scrimAlpha = if (overviewDark) 0.52f else 0.30f
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .drawBehind {
-                                    val p = reveal.value.coerceIn(0f, 1f)
-                                    drawRect(Color.Black.copy(alpha = 0.52f * p))
-                                }
+                                .drawBackdrop(
+                                    backdrop = behind,
+                                    shape = scrimShape,
+                                    effects = {
+                                        val r = (1.5.dp * backdropFocus()).toPx()
+                                        if (r > 0.5f) blur(r, TileMode.Clamp)
+                                    },
+                                    highlight = null,
+                                    shadow = null,
+                                    onDrawSurface = {
+                                        val p = backdropFocus()
+                                        if (p > 0.001f) {
+                                            drawRect(Color.Black.copy(alpha = scrimAlpha * p))
+                                        }
+                                    },
+                                )
                                 .pointerInput(target.id, cardMenuSession) {
                                     awaitEachGesture {
                                         val down = awaitFirstDown(requireUnconsumed = false)
@@ -1516,14 +1515,13 @@ fun TabOverviewScreen(
                         )
 
                         val isLandscape = layoutProfile != BrowserLayoutProfile.PHONE_PORTRAIT
-                        val ctxAspect = if (isLandscape) 1.16f else 0.68f
-                        val bounds = cardBoundsMap[target.id]
-                        val cardW = if (bounds != null && bounds.width > 10f) {
+                        val ctxAspect = source?.aspect ?: overviewCardAspectRatio(layoutProfile, maxWidth.value, maxHeight.value)
+                        val bounds = (source?.bounds ?: cardBoundsMap[target.id])?.translate(-overviewOrigin - Offset(cutoutLeft, 0f))
+                        val previewW = if (bounds != null && bounds.width > 10f) {
                             with(density) { bounds.width.toDp() }
                         } else {
                             ((maxWidth - 46.dp) * 0.5f).coerceInSafe(120.dp, 200.dp)
                         }
-                        val previewW = if (isLandscape) minOf(cardW, 240.dp) else cardW
                         val cardH = previewW / ctxAspect + 26.dp
                         val safeTop = topSafeDp + 10.dp
                         val safeBottom = (maxHeight - navBottomDp - 10.dp).coerceAtLeast(safeTop + 120.dp)
@@ -1539,14 +1537,15 @@ fun TabOverviewScreen(
                         val cardDestTop: androidx.compose.ui.unit.Dp
                         val menuLeft: androidx.compose.ui.unit.Dp
                         val menuDestTop: androidx.compose.ui.unit.Dp
+                        val openAboveCard: Boolean
+                        val isRightMenuColumn: Boolean
 
                         if (isLandscape && maxWidth >= previewW + menuW + gapDp + 24.dp) {
                             // Side-by-side placement in landscape so card & menu never overflow vertical viewport
-                            menuH = menuMetrics.constrainedHeight(
-                                cardContextMenuItems,
-                                safeHeight = (safeBottom - safeTop).coerceAtLeast(140.dp),
-                            )
+                            menuH = menuMetrics.height(cardContextMenuItems).coerceAtMost(safeBottom - safeTop)
                             val isCardInRightHalf = (cardLeftOrig + previewW * 0.5f) > maxWidth * 0.5f
+                            isRightMenuColumn = isCardInRightHalf
+                            openAboveCard = false
                             if (isCardInRightHalf) {
                                 cardDestLeft = cardLeftOrig.coerceInSafe(menuW + gapDp + 12.dp, maxWidth - previewW - 12.dp)
                                 menuLeft = (cardDestLeft - gapDp - menuW).coerceInSafe(12.dp, maxWidth - menuW - 12.dp)
@@ -1560,22 +1559,33 @@ fun TabOverviewScreen(
                             val portraitMenuBottom = (safeBottom - 64.dp).coerceAtLeast(safeTop + 140.dp)
                             val availPortraitH = (portraitMenuBottom - safeTop).coerceAtLeast(140.dp)
                             val maxMenuH = (availPortraitH - cardH - gapDp).coerceAtLeast(minOf(160.dp, availPortraitH))
-                            menuH = menuMetrics.constrainedHeight(cardContextMenuItems, safeHeight = maxMenuH)
-                            val openAbove = (cardTopOrig + cardH * 0.5f) > maxHeight * 0.54f
+                            menuH = menuMetrics.height(cardContextMenuItems).coerceAtMost(maxMenuH)
+                            openAboveCard = (cardTopOrig + cardH * 0.5f) > maxHeight * 0.54f
                             cardDestLeft = cardLeftOrig.coerceInSafe(12.dp, maxWidth - previewW - 12.dp)
-                            if (openAbove) {
+                            if (openAboveCard) {
                                 val minCardBottom = minOf(safeTop + menuH + gapDp + cardH, portraitMenuBottom)
                                 val clampedCardBottom = (cardTopOrig + cardH).coerceInSafe(minCardBottom, portraitMenuBottom)
-                                cardDestTop = (clampedCardBottom - cardH).coerceAtLeast(safeTop)
+                                val rawDestTop = (clampedCardBottom - cardH).coerceAtLeast(safeTop)
+                                // Ensure a subtle tactile shift if card already fits without displacement
+                                cardDestTop = if (abs((rawDestTop - cardTopOrig).value) < 4f) {
+                                    (rawDestTop + 6.dp).coerceAtMost((portraitMenuBottom - cardH).coerceAtLeast(safeTop))
+                                } else {
+                                    rawDestTop
+                                }
                                 menuDestTop = (cardDestTop - gapDp - menuH).coerceInSafe(safeTop, portraitMenuBottom - menuH)
                             } else {
                                 val maxTotalTop = (portraitMenuBottom - (cardH + gapDp + menuH)).coerceAtLeast(safeTop)
-                                cardDestTop = cardTopOrig.coerceInSafe(safeTop, maxTotalTop)
+                                val rawDestTop = cardTopOrig.coerceInSafe(safeTop, maxTotalTop)
+                                cardDestTop = if (abs((rawDestTop - cardTopOrig).value) < 4f) {
+                                    (rawDestTop - 6.dp).coerceAtLeast(safeTop)
+                                } else {
+                                    rawDestTop
+                                }
                                 menuDestTop = (cardDestTop + cardH + gapDp).coerceInSafe(safeTop, portraitMenuBottom - menuH)
                             }
-                            val isRightColumn = (cardLeftOrig + cardW * 0.5f) > maxWidth * 0.5f
-                            menuLeft = if (isRightColumn) {
-                                (cardLeftOrig + cardW - menuW).coerceInSafe(12.dp, maxWidth - menuW - 12.dp)
+                            isRightMenuColumn = (cardLeftOrig + previewW * 0.5f) > maxWidth * 0.5f
+                            menuLeft = if (isRightMenuColumn) {
+                                (cardLeftOrig + previewW - menuW).coerceInSafe(12.dp, maxWidth - menuW - 12.dp)
                             } else {
                                 cardLeftOrig.coerceInSafe(12.dp, maxWidth - menuW - 12.dp)
                             }
@@ -1591,7 +1601,7 @@ fun TabOverviewScreen(
                             modifier = Modifier
                                 .align(AbsoluteAlignment.TopLeft)
                                 .offset {
-                                    val p = reveal.value.coerceIn(0f, 1f)
+                                    val p = placement.value.coerceIn(0f, 1f)
                                     IntOffset(
                                         lerp(cardLeftOrigPx, cardDestLeftPx, p).roundToInt(),
                                         lerp(cardTopOrigPx, cardDestTopPx, p).roundToInt(),
@@ -1599,8 +1609,7 @@ fun TabOverviewScreen(
                                 }
                                 .width(previewW)
                                 .graphicsLayer {
-                                    val p = reveal.value.coerceIn(0f, 1f)
-                                    val s = lerp(1f, 1.04f, p)
+                                    val s = cardScale.value
                                     scaleX = s
                                     scaleY = s
                                 },
@@ -1610,31 +1619,59 @@ fun TabOverviewScreen(
                                 thumbnail = state.thumbnails[target.id],
                                 favicon = state.favicons[target.id],
                                 favorites = state.favorites,
-                                isActive = false,
+                                isActive = target.id == state.activeTabIdByGroup[target.groupId],
                                 isDragged = false,
                                 isPrivateGroup = currentGroup.isPrivate,
-                                isDark = isDark || currentGroup.isPrivate,
+                                isDark = isDark,
                                 aspectRatio = ctxAspect,
+                                startPagePreview = if (target.isStartPage) {
+                                    {
+                                        StartPageCardPreview(
+                                            state = state,
+                                            profile = layoutProfile,
+                                            isPrivate = currentGroup.isPrivate,
+                                            tabId = target.id,
+                                            chromeTopPadding = startPageTopPadding,
+                                            viewport = Size(gridLayout.width, gridLayout.height),
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
                                 onClose = {},
                             )
                         }
 
-                        // 250.dp native LiquidKit menu card with Move Submenu support
-                        LiquidKitGlassSurface(
-                            backdrop = behind,
-                            shape = OverviewMenuShape,
-                            tint = Color.Unspecified,
+                        val menuOriginX = if (isRightMenuColumn) 0.85f else 0.15f
+                        val menuOriginY = if (openAboveCard) 1f else 0f
+
+                        // Diffuse the grid before laying down the material and its sharp menu labels.
+                        Box(
                             modifier = Modifier
                                 .align(AbsoluteAlignment.TopLeft)
                                 .absoluteOffset(x = menuLeft, y = menuDestTop)
                                 .size(width = menuW, height = menuH)
                                 .graphicsLayer {
-                                    val p = reveal.value.coerceIn(0f, 1f)
+                                    val p = ((placement.value - 0.42f) / 0.58f).coerceIn(0f, 1f)
                                     alpha = p
-                                    val s = lerp(0.86f, 1f, p)
+                                    val s = lerp(0.84f, 1f, p)
                                     scaleX = s
                                     scaleY = s
-                                },
+                                    transformOrigin = TransformOrigin(menuOriginX, menuOriginY)
+                                }
+                                .shadow(10.dp, OverviewMenuShape)
+                                .clip(OverviewMenuShape)
+                                .drawBackdrop(
+                                    backdrop = behind,
+                                    shape = { OverviewMenuShape },
+                                    effects = { blur(24.dp.toPx(), TileMode.Clamp) },
+                                    highlight = null,
+                                    shadow = null,
+                                    onDrawSurface = {
+                                        drawRect(if (android.os.Build.VERSION.SDK_INT >= 31) menuTint else menuTint.copy(alpha = 0.98f))
+                                    },
+                                )
+                                .border(0.65.dp, Color.White.copy(alpha = if (overviewDark) 0.16f else 0.54f), OverviewMenuShape),
                         ) {
                             LiquidKitMenuPanel(
                                 state = cardContextMenuState,
@@ -1661,21 +1698,16 @@ private fun TabletOverviewTopBar(
     moreMenuState: io.liquidkit.LiquidKitMenuState,
     moreMenuItems: List<LiquidKitMenuItem>,
     backdrop: Backdrop,
+    controls: OverviewControlColors,
     ink: Color,
     secondary: Color,
     accentBlue: Color,
     isSearchActive: Boolean,
     onToggleSearch: () -> Unit,
-    onAddTab: () -> Unit,
+    addTabTrigger: Modifier,
     onDone: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    val pillHighlightColor = if (liquidKitAppearance().dark) {
-        Color.White.copy(alpha = 0.16f)
-    } else {
-        Color.Black.copy(alpha = 0.08f)
-    }
-
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -1699,6 +1731,7 @@ private fun TabletOverviewTopBar(
                 LiquidKitIconButton(
                     onClick = { if (groupsMenuItems.isNotEmpty()) groupsMenuState.show() },
                     backdrop = backdrop,
+                    surfaceColor = controls.toolbarButton,
                     size = 44.dp,
                     modifier = Modifier
                         .liquidKitMenuSource(groupsMenuState, cornerRadius = 22.dp)
@@ -1728,6 +1761,7 @@ private fun TabletOverviewTopBar(
                 LiquidKitIconButton(
                     onClick = { if (moreMenuItems.isNotEmpty()) moreMenuState.show() },
                     backdrop = backdrop,
+                    surfaceColor = controls.toolbarButton,
                     size = 44.dp,
                     modifier = Modifier
                         .liquidKitMenuSource(moreMenuState, cornerRadius = 22.dp)
@@ -1750,13 +1784,13 @@ private fun TabletOverviewTopBar(
         }
 
         // Center iPadOS Group Switcher Capsule
-        LiquidKitGlassSurface(
-            backdrop = backdrop,
-            shape = CircleShape,
+        Box(
             modifier = Modifier
                 .align(Alignment.Center)
                 .widthIn(max = 420.dp)
-                .height(44.dp),
+                .height(44.dp)
+                .background(controls.track, CircleShape)
+                .border(0.6.dp, controls.trackOutline, CircleShape),
         ) {
             Row(
                 modifier = Modifier
@@ -1772,7 +1806,7 @@ private fun TabletOverviewTopBar(
                         modifier = Modifier
                             .height(36.dp)
                             .clip(CircleShape)
-                            .background(if (selected) pillHighlightColor else Color.Transparent)
+                            .background(if (selected) controls.selection else Color.Transparent)
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
@@ -1806,27 +1840,14 @@ private fun TabletOverviewTopBar(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            LiquidKitGlassSurface(
-                backdrop = backdrop,
-                shape = CircleShape,
-                interactive = true,
-                modifier = Modifier.height(44.dp),
+            Box(
+                modifier = Modifier.height(44.dp).background(controls.toolbarButton, CircleShape),
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = onAddTab,
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
+                    Box(Modifier.size(40.dp).clip(CircleShape).then(addTabTrigger), contentAlignment = Alignment.Center) {
                         TerraSymbolIcon(symbol = LiquidKitSymbol.Add, tint = ink, modifier = Modifier.size(19.dp))
                     }
                     Box(
@@ -1853,7 +1874,7 @@ private fun TabletOverviewTopBar(
                 onClick = onDone,
                 backdrop = backdrop,
                 size = 44.dp,
-                tint = accentBlue,
+                surfaceColor = accentBlue,
             ) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     TerraSymbolIcon(symbol = LiquidKitSymbol.Check, tint = Color.White, modifier = Modifier.size(18.dp))
@@ -1872,16 +1893,19 @@ private fun OverviewProgressiveBlurEdge(
     @Suppress("UNUSED_PARAMETER") blurEnabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
+    val artwork = LocalStartBackground.current.artwork
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(height)
             .drawBehind {
                 val darkT = darkFractionProvider().coerceIn(0f, 1f)
-                val baseColor = if (isTop) {
-                    lerpColor(Color(0xFFE7ECF6), Color(0xFF1B191D), darkT)
+                val baseColor = if (artwork != null) {
+                    lerpColor(if (isTop) artwork.top else artwork.bottom, Color.Black, 0.48f * darkT)
+                } else if (isTop) {
+                    lerpColor(OverviewLightTop, Color(0xFF1B191D), darkT)
                 } else {
-                    lerpColor(Color(0xFFD9E1EE), Color(0xFF101318), darkT)
+                    lerpColor(OverviewLightBottom, Color(0xFF101318), darkT)
                 }
                 val brush = if (isTop) {
                     Brush.verticalGradient(
@@ -1902,7 +1926,7 @@ private fun OverviewProgressiveBlurEdge(
                         1f to baseColor.copy(alpha = lerp(0.96f, 0.97f, darkT)),
                     )
                 }
-                drawRect(brush = brush)
+                drawRect(brush = brush, alpha = if (artwork == null) 1f else 0.30f)
             },
     )
 }
@@ -1914,28 +1938,23 @@ private fun OverviewSelectionBar(
     ink: Color,
     secondary: Color,
     accentBlue: Color,
-    isDarkTheme: Boolean = liquidKitAppearance().dark,
+    controls: OverviewControlColors,
     onCopyLinks: () -> Unit,
     onCloseSelected: () -> Unit,
     onDone: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val selectionDark = isDarkTheme
     Row(
         modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        val selectionTint = if (selectionDark) Color(0xFF1F222B).copy(alpha = 0.72f) else Color(0xFFF6F7FB).copy(alpha = 0.74f)
-        val selectionBorder = Color.White.copy(alpha = if (selectionDark) 0.16f else 0.65f)
-        LiquidKitGlassSurface(
-            backdrop = backdrop,
-            shape = CircleShape,
-            tint = selectionTint,
+        Box(
             modifier = Modifier
                 .weight(1f)
                 .height(48.dp)
-                .border(0.6.dp, selectionBorder, CircleShape),
+                .background(controls.button, CircleShape)
+                .border(0.6.dp, controls.trackOutline, CircleShape),
         ) {
             Row(
                 modifier = Modifier
@@ -1999,12 +2018,159 @@ private fun OverviewSelectionBar(
             onClick = onDone,
             backdrop = backdrop,
             size = 48.dp,
-            tint = accentBlue,
+            surfaceColor = accentBlue,
         ) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 TerraSymbolIcon(symbol = LiquidKitSymbol.Check, tint = Color.White, modifier = Modifier.size(19.dp))
             }
         }
+    }
+}
+
+@Composable
+private fun OverviewPinnedTab(
+    tab: BrowserTab,
+    favicon: ImageBitmap?,
+    dark: Boolean,
+    selected: Boolean,
+    selectionMode: Boolean,
+    onUnpin: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier,
+    onSelect: () -> Unit,
+) {
+    var showActions by remember(tab.id, selectionMode) { mutableStateOf(false) }
+    val fill = if (dark) Color(0xFF343438) else Color.White
+    val ink = if (dark) Color.White else Color(0xFF19191B)
+    val muted = if (dark) Color(0xFFC3C3CA) else Color(0xFF777780)
+    Row(
+        modifier = modifier.height(30.dp).shadow(3.dp, CircleShape).clip(CircleShape)
+            .background(fill).then(if (selected) Modifier.border(2.dp, OverviewAccentBlue, CircleShape) else Modifier)
+            .clickable(role = Role.Button, onClick = onSelect).padding(start = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (favicon != null) Image(favicon, null, Modifier.size(13.dp))
+        else TerraSymbolIcon(LiquidKitSymbol.Globe, muted, Modifier.size(14.dp))
+        BasicText(
+            tab.title.ifBlank { "起始页" }, modifier = Modifier.weight(1f).padding(start = 5.dp),
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+            style = TextStyle(color = ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+        )
+        if (!selectionMode) {
+            Box(
+                Modifier.size(30.dp).clickable(role = Role.Button) { showActions = true }
+                    .semantics { contentDescription = "固定标签页选项" },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(Modifier.size(22.dp).background(if (dark) Color(0xFF505056) else Color(0xFFF2F2F7), CircleShape), contentAlignment = Alignment.Center) {
+                    Image(Icons.Rounded.PushPin, null, Modifier.size(14.dp), colorFilter = ColorFilter.tint(muted))
+                }
+                if (showActions) {
+                    PinnedTabActions(dark, onDismiss = { showActions = false },
+                        onUnpin = { showActions = false; onUnpin() }, onClose = { showActions = false; onClose() })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PinnedTabActions(dark: Boolean, onDismiss: () -> Unit, onUnpin: () -> Unit, onClose: () -> Unit) {
+    val density = LocalDensity.current
+    val position = remember(density) {
+        val gap = with(density) { 6.dp.roundToPx() }
+        val inset = with(density) { 10.dp.roundToPx() }
+        val lead = with(density) { 40.dp.roundToPx() }
+        object : PopupPositionProvider {
+            override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize, layoutDirection: LayoutDirection, popupContentSize: IntSize): IntOffset {
+                val x = if (layoutDirection == LayoutDirection.Ltr) anchorBounds.center.x - lead - inset
+                    else anchorBounds.center.x + lead + inset - popupContentSize.width
+                val below = anchorBounds.bottom + gap - inset
+                val above = anchorBounds.top - gap + inset - popupContentSize.height
+                val y = if (below + popupContentSize.height <= windowSize.height) below else above
+                return IntOffset(x.coerceIn(0, (windowSize.width - popupContentSize.width).coerceAtLeast(0)),
+                    y.coerceIn(0, (windowSize.height - popupContentSize.height).coerceAtLeast(0)))
+            }
+        }
+    }
+    // A separate popup window gives both rows their full touch area even inside a clipped lazy-grid cell.
+    Popup(popupPositionProvider = position, onDismissRequest = onDismiss, properties = PopupProperties(focusable = true)) {
+        val shape = RoundedCornerShape(24.dp)
+        val ink = if (dark) Color.White else Color(0xFF19191B)
+        val destructive = if (dark) Color(0xFFFF6961) else Color(0xFFD92D25)
+        Column(Modifier.padding(10.dp).width(248.dp).shadow(8.dp, shape).clip(shape)
+            .background(if (dark) Color(0xF5363539) else Color(0xF6F7F3F0))
+            .border(0.75.dp, Color.White.copy(alpha = if (dark) 0.14f else 0.60f), shape).padding(vertical = 6.dp)) {
+            PinnedTabAction("取消固定", ink, onUnpin) {
+                Image(Icons.Rounded.PushPin, null, Modifier.size(19.dp).drawWithContent {
+                    drawContent()
+                    drawLine(ink, Offset(size.width * 0.1f, size.height * 0.1f),
+                        Offset(size.width * 0.9f, size.height * 0.9f), 1.4.dp.toPx())
+                }, colorFilter = ColorFilter.tint(ink))
+            }
+            PinnedTabAction("关闭", destructive, onClose) {
+                TerraSymbolIcon(LiquidKitSymbol.Close, destructive, Modifier.size(18.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun PinnedTabAction(title: String, ink: Color, action: () -> Unit, icon: @Composable () -> Unit) {
+    Row(Modifier.fillMaxWidth().height(44.dp).clickable(role = Role.Button, onClick = action).padding(horizontal = 18.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        icon()
+        BasicText(title, style = TextStyle(color = ink, fontSize = 16.sp))
+    }
+}
+
+@Composable
+private fun DismissingOverviewCard(
+    card: DismissingTabCard,
+    state: TerraBrowserState,
+    gridLayout: OverviewGridLayout,
+    isPrivate: Boolean,
+    isDark: Boolean,
+    startPageTopPadding: Dp,
+    onFinished: () -> Unit,
+) {
+    val density = LocalDensity.current
+    val offset = remember(card) { Animatable(card.startX) }
+    LaunchedEffect(card) {
+        val leftEdge = -card.position.x - card.widthPx * (1f + card.scale) / 2f
+        offset.updateBounds(lowerBound = leftEdge - with(density) { 8.dp.toPx() })
+        offset.animateTo(
+            leftEdge - card.widthPx * 0.55f,
+            spring(dampingRatio = 0.96f, stiffness = 180f),
+            initialVelocity = card.velocity.coerceAtMost(0f),
+        )
+        onFinished()
+    }
+    Box(
+        Modifier.absoluteOffset { IntOffset(card.position.x.roundToInt(), card.position.y.roundToInt()) }
+            .width(with(density) { card.widthPx.toDp() })
+            .graphicsLayer {
+                translationX = offset.value
+                scaleX = card.scale
+                scaleY = card.scale
+            }
+            .clearAndSetSemantics {},
+    ) {
+        OverviewTabCard(
+            tab = card.tab, thumbnail = card.thumbnail, favicon = card.favicon, favorites = state.favorites,
+            isActive = card.active, isDragged = false, isPrivateGroup = isPrivate, isDark = isDark,
+            aspectRatio = gridLayout.aspect,
+            liftFraction = { ((card.scale - 1f) / (SwipeLiftScale - 1f)).coerceIn(0f, 1f) },
+            startPagePreview = if (card.tab.isStartPage) {
+                {
+                    StartPageCardPreview(
+                        state, gridLayout.profile, isPrivate, Size(gridLayout.width, gridLayout.height),
+                        card.tab.id, startPageTopPadding,
+                    )
+                }
+            } else null,
+            onClose = null,
+        )
     }
 }
 
@@ -2021,18 +2187,19 @@ private fun OverviewTabCard(
     aspectRatio: Float = 0.68f,
     isSelectionMode: Boolean = false,
     isSelected: Boolean = false,
-    chromeAlphaProvider: () -> Float = { 1f },
     hidePreviewProvider: () -> Boolean = { false },
+    liftFraction: () -> Float = { 0f },
     startPagePreview: (@Composable () -> Unit)? = null,
-    onPreviewPositioned: ((Rect) -> Unit)? = null,
-    onClose: () -> Unit,
+    onPreviewPositioned: ((LayoutCoordinates) -> Unit)? = null,
+    onClose: (() -> Unit)?,
 ) {
     val accentBlue = OverviewAccentBlue
     val cardSurface = if (isDark) Color(0xFF1F222A) else Color(0xFFFDFEFF)
-    val labelColor = if (isDark || isPrivateGroup) Color.White else Color(0xFF111318)
+    val artwork = LocalStartBackground.current.artwork
+    val labelColor = if (isDark || artwork?.wantsLightText(isDark) == true) Color.White else Color(0xFF111318)
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().semantics { selected = if (isSelectionMode) isSelected else isActive },
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
@@ -2042,11 +2209,13 @@ private fun OverviewTabCard(
                 .aspectRatio(aspectRatio)
                 .onGloballyPositioned { coords ->
                     if (coords.isAttached) {
-                        onPreviewPositioned?.invoke(coords.boundsInRoot())
+                        onPreviewPositioned?.invoke(coords)
                     }
                 }
                 .graphicsLayer {
                     alpha = if (hidePreviewProvider()) 0f else 1f
+                    shape = OverviewCardShape
+                    shadowElevation = 4.dp.toPx() + 8.dp.toPx() * liftFraction()
                 }
                 .clip(OverviewCardShape)
                 .background(cardSurface)
@@ -2074,19 +2243,8 @@ private fun OverviewTabCard(
                 MiniWebPreviewFallback(tab = tab, isDark = isDark)
             }
 
-            if (isSelected || isDragged || isActive) {
-                Box(
-                    modifier = Modifier
-                        .matchParentSize()
-                        .graphicsLayer {
-                            alpha = if (isSelected || isDragged) 1f else chromeAlphaProvider()
-                        }
-                        .border(
-                            width = if (isSelected || isDragged) 2.5.dp else 1.8.dp,
-                            color = accentBlue,
-                            shape = OverviewCardShape,
-                        ),
-                )
+            if (isSelected || isDragged) {
+                Box(Modifier.matchParentSize().border(2.5.dp, accentBlue, OverviewCardShape))
             }
 
             if (isSelectionMode) {
@@ -2109,35 +2267,21 @@ private fun OverviewTabCard(
                     }
                 }
             } else {
-                // Top-right circular close button with generous 36dp hit target
+                // Keep the visual close button tucked into the corner with a larger touch target.
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(2.dp)
-                        .size(36.dp)
-                        .graphicsLayer {
-                            alpha = chromeAlphaProvider()
-                        }
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = onClose,
+                        .size(44.dp)
+                        .then(
+                            if (onClose != null) Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onClose,
+                            ) else Modifier,
                         ),
-                    contentAlignment = Alignment.Center,
+                    contentAlignment = Alignment.TopEnd,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(26.dp)
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.48f)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        TerraSymbolIcon(
-                            symbol = LiquidKitSymbol.Close,
-                            tint = Color.White,
-                            modifier = Modifier.size(12.dp),
-                        )
-                    }
+                    OverviewCloseButtonFace(isDark, Modifier.padding(top = 4.dp, end = 4.dp).size(23.dp))
                 }
             }
         }
@@ -2147,32 +2291,14 @@ private fun OverviewTabCard(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
             modifier = Modifier
                 .padding(horizontal = 4.dp)
-                .graphicsLayer {
-                    alpha = chromeAlphaProvider()
-                },
+                .heightIn(min = 16.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(15.dp)
-                    .clip(OverviewFaviconShape)
-                    .background(Color(tab.accentColorArgb)),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (favicon != null && !tab.isStartPage) {
-                    Image(
-                        bitmap = favicon,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else if (tab.isStartPage) {
-                    SafariCompassIcon(color = Color.White, modifier = Modifier.size(10.dp))
-                } else {
-                    BasicText(
-                        text = tab.title.take(1).uppercase(),
-                        style = TextStyle(color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold),
-                    )
-                }
+            if (favicon != null && !tab.isStartPage) {
+                Image(favicon, null, Modifier.size(15.dp).clip(OverviewFaviconShape), contentScale = ContentScale.Fit)
+            } else {
+                val iconInk = labelColor.copy(alpha = 0.56f)
+                if (tab.isStartPage) SafariCompassIcon(color = iconInk, modifier = Modifier.size(13.dp))
+                else TerraSymbolIcon(LiquidKitSymbol.Globe, iconInk, Modifier.size(13.dp))
             }
             BasicText(
                 text = tab.title.ifBlank { "起始页" },
@@ -2190,67 +2316,68 @@ private fun MiniStartPagePreview(
     isDark: Boolean,
     favorites: List<FavoriteItem> = emptyList(),
 ) {
-    val bg = if (isPrivate) Color(0xFF1B1C21) else if (isDark) Color(0xFF161A24) else Color(0xFFF1F4FA)
     val surfaceBar = if (isDark || isPrivate) Color.White.copy(alpha = 0.08f) else Color.White
     val mutedInk = if (isPrivate || isDark) Color.White.copy(alpha = 0.45f) else Color(0xFF8E8E93)
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(bg)
-            .padding(12.dp),
-        verticalArrangement = if (favorites.isEmpty()) Arrangement.Center else Arrangement.spacedBy(10.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        if (favorites.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(surfaceBar),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (isPrivate) {
-                    SafariPrivateMaskIcon(color = mutedInk, modifier = Modifier.size(18.dp))
-                } else {
-                    SafariCompassIcon(color = OverviewAccentBlue, modifier = Modifier.size(18.dp))
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(0.84f)
-                    .height(22.dp)
-                    .clip(MiniStartBarShape)
-                    .background(surfaceBar),
-            )
-        } else {
-            Spacer(Modifier.height(6.dp))
-            favorites.take(8).chunked(4).forEach { row ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+    Box(Modifier.fillMaxSize()) {
+        StartPageBackdrop(isPrivate || isDark, blurred = false, modifier = Modifier.fillMaxSize())
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(12.dp),
+            verticalArrangement = if (favorites.isEmpty()) Arrangement.Center else Arrangement.spacedBy(10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            if (favorites.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(surfaceBar),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    row.forEach { fav ->
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .aspectRatio(1f)
-                                .clip(MiniStartTileShape)
-                                .background(Color(fav.colorArgb)),
-                        )
-                    }
-                    repeat(4 - row.size) {
-                        Spacer(Modifier.weight(1f))
+                    if (isPrivate) {
+                        SafariPrivateMaskIcon(color = mutedInk, modifier = Modifier.size(18.dp))
+                    } else {
+                        SafariCompassIcon(color = OverviewAccentBlue, modifier = Modifier.size(18.dp))
                     }
                 }
+                Spacer(Modifier.height(10.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(0.84f)
+                        .height(22.dp)
+                        .clip(MiniStartBarShape)
+                        .background(surfaceBar),
+                )
+            } else {
+                Spacer(Modifier.height(6.dp))
+                favorites.take(8).chunked(4).forEach { row ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        row.forEach { fav ->
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .aspectRatio(1f)
+                                    .clip(MiniStartTileShape)
+                                    .background(Color(fav.colorArgb)),
+                            )
+                        }
+                        repeat(4 - row.size) {
+                            Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(26.dp)
+                        .clip(MiniStartBarShape)
+                        .background(surfaceBar),
+                )
             }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(26.dp)
-                    .clip(MiniStartBarShape)
-                    .background(surfaceBar),
-            )
         }
     }
 }
@@ -2311,6 +2438,19 @@ private fun MiniWebPreviewFallback(tab: BrowserTab, isDark: Boolean) {
     }
 }
 
+internal fun recentlyClosedMenuItems(state: TerraBrowserState, afterActions: Boolean = false): List<LiquidKitMenuItem> {
+    if (state.activeGroup.isPrivate || state.recentlyClosedTabs.isEmpty()) return emptyList()
+    return state.recentlyClosedTabs.mapIndexed { index, (tab, _) ->
+        LiquidKitMenuItem(
+            key = "reopen:${tab.id}",
+            title = tab.title.ifBlank { tab.host.ifBlank { tab.url } },
+            subtitle = tab.host,
+            symbol = LiquidKitSymbol.HistoryClock,
+            startsSection = afterActions && index == 0,
+        )
+    }
+}
+
 /**
  * Dynamic Expanding Bottom Group Switcher Pill:
  * - Resting edge (private / default group): 2-item layout `[ 无痕浏览 | N个标签页 ]`
@@ -2327,13 +2467,14 @@ private fun DynamicBottomGroupBar(
     pagerState: androidx.compose.foundation.pager.PagerState,
     isExpandedBar: Boolean,
     backdrop: Backdrop,
+    controls: OverviewControlColors,
     ink: Color,
     @Suppress("UNUSED_PARAMETER") secondary: Color,
     accentBlue: Color,
     isDarkTheme: Boolean = liquidKitAppearance().dark,
     onScrubbingChange: (Boolean) -> Unit,
     onEnterSelectionMode: () -> Unit,
-    onAddTab: () -> Unit,
+    addTabTrigger: Modifier,
     onDone: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -2344,8 +2485,16 @@ private fun DynamicBottomGroupBar(
     val triggerHaptic = rememberLiquidKitHaptics()
     val density = LocalDensity.current
 
-    var isTabInteracting by remember { mutableStateOf(false) }
-    val isSwitching = isExpandedBar || isTabInteracting
+    val pillInteractions = remember { MutableInteractionSource() }
+    val isTabInteracting by pillInteractions.collectIsDraggedAsState()
+    val isPagerDragged by pagerState.interactionSource.collectIsDraggedAsState()
+    var pageDragSettling by remember { mutableStateOf(false) }
+    LaunchedEffect(isPagerDragged, pagerState.isScrollInProgress) {
+        if (isPagerDragged) pageDragSettling = true
+        else if (!pagerState.isScrollInProgress) pageDragSettling = false
+    }
+    val isSwitching = isExpandedBar || isTabInteracting || isPagerDragged ||
+        (pageDragSettling && pagerState.isScrollInProgress)
 
     val count = groups.size.coerceAtLeast(1)
     val selectedPositionProvider = remember(pagerState, count) {
@@ -2415,28 +2564,33 @@ private fun DynamicBottomGroupBar(
     BackHandler(enabled = groupPillMenuState.expanded) { groupPillMenuState.dismiss() }
 
     var pillScrollJob by remember { mutableStateOf<Job?>(null) }
+    val groupTitles = groups.map { state.groupTitle(it) }
+    val textMeasurer = rememberTextMeasurer()
+    val naturalWidths = remember(groupTitles, density, textMeasurer) {
+        FloatArray(groupTitles.size) { index ->
+            val textWidth = textMeasurer.measure(groupTitles[index], GroupLabelStyle, maxLines = 1).size.width
+            textWidth + with(density) { 36.dp.toPx() }
+        }
+    }
 
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .height(52.dp),
+            .height(60.dp),
         contentAlignment = Alignment.Center,
     ) {
         val fullWidth = maxWidth
-        val sideBtnWidth = 48.dp
+        val sideBtnWidth = 50.dp
         val gap = 10.dp
         val fullWidthPx = with(density) { fullWidth.toPx() }.coerceAtLeast(1f)
         val sideBtnWidthPx = with(density) { sideBtnWidth.toPx() }
         val gapPx = with(density) { gap.toPx() }
-        val maxRestingW = (fullWidthPx - sideBtnWidthPx * 2f - gapPx * 2f)
-            .coerceAtLeast(with(density) { 160.dp.toPx() })
-        val restingPillWidthPx = if (count <= 1) {
-            minOf(maxRestingW, with(density) { 148.dp.toPx() })
-        } else {
-            maxRestingW
-        }
-        val expandedPillWidthPx = fullWidthPx.coerceAtLeast(restingPillWidthPx)
-        val canExpandOnScrub = count >= 2 && (expandedPillWidthPx - restingPillWidthPx) > with(density) { 6.dp.toPx() }
+        val maxRestingW = (fullWidthPx - 2f * (sideBtnWidthPx + gapPx)).coerceAtLeast(1f)
+        val restingPillWidthPx = (naturalWidths.take(2).sum() + with(density) { 8.dp.toPx() })
+            .coerceIn(1f, maxRestingW)
+        val expandedPillWidthPx = (restingPillWidthPx + 2f * (sideBtnWidthPx + gapPx)).coerceAtMost(fullWidthPx)
+        val restingSideInset = (fullWidthPx - expandedPillWidthPx) * 0.5f
+        val canExpandOnScrub = count > 2 && (expandedPillWidthPx - restingPillWidthPx) > with(density) { 6.dp.toPx() }
 
         val morphSpring = remember { LiquidKitSpring.swiftUI(0.32f, 0.84f) }
         val expandFractionState = animateFloatAsState(
@@ -2445,9 +2599,7 @@ private fun DynamicBottomGroupBar(
             label = "GroupPillExpand",
         )
 
-        val sideTuckPx = with(density) { 12.dp.toPx() }
-        val pillHeightPx = with(density) { 48.dp.toPx() }.roundToInt()
-        val pagerWidthPx = with(density) { (fullWidth + 32.dp).toPx() }
+        val pillHeightPx = with(density) { 60.dp.roundToPx() }
         // Opaque muted tint because TabInkShader multiplies glyph alpha * ink.a inside the lens.
         val unselectedTabInk by animateColorAsState(
             targetValue = if (isDarkTheme) Color(0xFF9A9FA8) else Color(0xFF6E737D),
@@ -2455,52 +2607,47 @@ private fun DynamicBottomGroupBar(
             label = "UnselectedGroupTabInk",
         )
 
-        // Side [+] and [✓] stay composed and animate smoothly via graphicsLayer (zero unmount pop)
-        LiquidKitIconButton(
-            onClick = { if (expandFractionState.value < 0.45f) onAddTab() },
-            backdrop = backdrop,
-            size = sideBtnWidth,
+        // The end buttons travel past the growing track and return on release.
+        Box(
             modifier = Modifier
                 .align(Alignment.CenterStart)
+                .size(sideBtnWidth)
                 .graphicsLayer {
                     val e = expandFractionState.value
-                    alpha = (1f - e * 1.55f).coerceIn(0f, 1f)
-                    val s = lerp(1f, 0.40f, e)
-                    scaleX = s
-                    scaleY = s
-                    translationX = lerp(0f, sideTuckPx, e)
-                },
+                    alpha = (1f - e * e).coerceIn(0f, 1f)
+                    translationX = lerp(restingSideInset, -sideBtnWidthPx - gapPx, e)
+                }
+                .background(controls.button, CircleShape)
+                .border(0.6.dp, controls.trackOutline, CircleShape)
+                .then(addTabTrigger),
+            contentAlignment = Alignment.Center,
         ) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                TerraSymbolIcon(symbol = LiquidKitSymbol.Add, tint = ink, modifier = Modifier.size(20.dp))
-            }
+            TerraSymbolIcon(symbol = LiquidKitSymbol.Add, tint = ink, modifier = Modifier.size(30.dp))
         }
 
         LiquidKitIconButton(
             onClick = { if (expandFractionState.value < 0.45f) onDone() },
             backdrop = backdrop,
             size = sideBtnWidth,
-            tint = accentBlue,
+            surfaceColor = accentBlue,
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .graphicsLayer {
                     val e = expandFractionState.value
-                    alpha = (1f - e * 1.55f).coerceIn(0f, 1f)
-                    val s = lerp(1f, 0.40f, e)
-                    scaleX = s
-                    scaleY = s
-                    translationX = lerp(0f, -sideTuckPx, e)
+                    alpha = (1f - e * e).coerceIn(0f, 1f)
+                    translationX = lerp(-restingSideInset, sideBtnWidthPx + gapPx, e)
                 },
         ) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                TerraSymbolIcon(symbol = LiquidKitSymbol.Check, tint = Color.White, modifier = Modifier.size(19.dp))
+                TerraSymbolIcon(
+                    symbol = LiquidKitSymbol.Check,
+                    tint = Color.White,
+                    modifier = Modifier.size(28.dp).graphicsLayer { scaleY = 1.25f },
+                )
             }
         }
 
-        val latestPagerState by rememberUpdatedState(pagerState)
-
         val restingInnerWidthPx = (restingPillWidthPx - with(density) { 8.dp.toPx() }).coerceAtLeast(1f)
-        val groupTitles = groups.map { state.groupTitle(it) }
 
         LiquidKitAnchoredMenuHost(
             state = groupPillMenuState,
@@ -2522,42 +2669,32 @@ private fun DynamicBottomGroupBar(
             Box(modifier = Modifier.fillMaxSize()) {
                 ClampedGroupPillBar(
                     groupTitles = groupTitles,
+                    naturalWidthsPx = naturalWidths,
                     restingInnerWidthPx = restingInnerWidthPx,
-                    pagerWidthPx = pagerWidthPx,
-                    latestPagerState = latestPagerState,
+                    pagerState = pagerState,
                     selectedPositionProvider = selectedPositionProvider,
                     backdrop = backdrop,
+                    controls = controls,
                     ink = ink,
                     unselectedTabInk = unselectedTabInk,
                     isDarkTheme = isDarkTheme,
+                    isSwitching = isSwitching,
+                    expansion = { expandFractionState.value },
+                    pillInteractions = pillInteractions,
                     isTabInteracting = isTabInteracting,
-                    onInteractingChange = { active ->
-                        isTabInteracting = active
-                        if (active) {
-                            pillScrollJob?.cancel()
-                            onScrubbingChange(true)
-                        } else if (pillScrollJob?.isActive != true) {
-                            onScrubbingChange(false)
-                        }
+                    onScrubbingChange = { active ->
+                        if (active) pillScrollJob?.cancel()
+                        onScrubbingChange(active)
                     },
-                    onScrubbingChange = onScrubbingChange,
                     onAnimateToPage = { dest ->
                         val target = dest.coerceInSafe(0, count - 1)
                         pillScrollJob?.cancel()
-                        lateinit var job: Job
-                        job = scope.launch {
-                            try {
-                                latestPagerState.animateScrollToPage(
-                                    page = target,
-                                    animationSpec = pagerSnapSpring,
-                                )
-                            } finally {
-                                if (pillScrollJob === job && !isTabInteracting) {
-                                    onScrubbingChange(false)
-                                }
-                            }
+                        pillScrollJob = scope.launch {
+                            pagerState.animateScrollToPage(
+                                page = target,
+                                animationSpec = pagerSnapSpring,
+                            )
                         }
-                        pillScrollJob = job
                     },
                     onOpenMenu = {
                         if (groupPillMenuItems.isNotEmpty()) {
@@ -2568,7 +2705,7 @@ private fun DynamicBottomGroupBar(
                     onHoverTick = { triggerHaptic(LiquidKitHaptic.SelectionTick) },
                     modifier = Modifier
                         .fillMaxSize()
-                        .liquidKitMenuSource(groupPillMenuState, cornerRadius = 24.dp),
+                        .liquidKitMenuSource(groupPillMenuState, cornerRadius = sideBtnWidth / 2),
                 )
 
                 // Off-hit-area anchor trigger so MenuTrigger registers bounds for show()
@@ -2597,6 +2734,7 @@ private fun OverviewSearchBar(
     onQueryChange: (String) -> Unit,
     onDismiss: () -> Unit,
     backdrop: Backdrop,
+    controls: OverviewControlColors,
     ink: Color,
     secondary: Color,
     modifier: Modifier = Modifier,
@@ -2604,23 +2742,17 @@ private fun OverviewSearchBar(
     val focusRequester = remember { FocusRequester() }
     LaunchedEffect(Unit) { focusRequester.requestFocus() }
 
-    val isDarkSearch = liquidKitAppearance().dark
-    val searchTint = if (isDarkSearch) Color(0xFF1F222B).copy(alpha = 0.72f) else Color(0xFFF6F7FB).copy(alpha = 0.76f)
-    val searchBorder = Color.White.copy(alpha = if (isDarkSearch) 0.16f else 0.65f)
-
     Row(
         modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        LiquidKitGlassSurface(
-            backdrop = backdrop,
-            shape = CircleShape,
-            tint = searchTint,
+        Box(
             modifier = Modifier
                 .weight(1f)
                 .height(46.dp)
-                .border(0.6.dp, searchBorder, CircleShape),
+                .background(controls.button, CircleShape)
+                .border(0.6.dp, controls.trackOutline, CircleShape),
         ) {
             Row(
                 modifier = Modifier
@@ -2671,6 +2803,7 @@ private fun OverviewSearchBar(
             onClick = onDismiss,
             backdrop = backdrop,
             size = 46.dp,
+            surfaceColor = controls.button,
         ) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 TerraSymbolIcon(symbol = LiquidKitSymbol.Close, tint = ink, modifier = Modifier.size(17.dp))
@@ -2684,14 +2817,50 @@ internal data class GroupPillLayout(
     val slotWidths: FloatArray,
     val totalContentWidth: Float,
     val maxScroll: Float,
-    val compactSlotLefts: FloatArray = slotLefts,
-    val compactSlotWidths: FloatArray = slotWidths,
-    val compactTotalContentWidth: Float = totalContentWidth,
-    val compactMaxScroll: Float = maxScroll,
 ) {
-    fun indexAt(worldX: Float): Int = indexInSlots(slotLefts, slotWidths, worldX)
+    private fun center(index: Int) = slotLefts[index] + slotWidths[index] / 2f
 
-    fun activeSlotWidthAt(position: Float): Float = activeWidthInSlots(slotWidths, position)
+    // The finger moves in pixels while the pager moves between label centers.
+    fun positionAfterDrag(position: Float, fingerDelta: Float): Float {
+        val last = slotWidths.lastIndex
+        if (last <= 0) return 0f
+        val start = position.coerceIn(0f, last.toFloat())
+        val left = start.toInt()
+        val distance = if (last == 1) fingerDelta else -fingerDelta
+        val x = lerp(center(left), center((left + 1).coerceAtMost(last)), start - left) + distance
+        if (x <= center(0)) return 0f
+        for (i in 1..last) {
+            val rightCenter = center(i)
+            if (x <= rightCenter) {
+                val leftCenter = center(i - 1)
+                return i - 1 + (x - leftCenter) / (rightCenter - leftCenter)
+            }
+        }
+        return last.toFloat()
+    }
+}
+
+/** Own the pager's scroll mutation for the entire scrub, including reversals. */
+private class GroupPillDragState(
+    private val pager: PagerState,
+    private val layout: () -> GroupPillLayout,
+) : DraggableState {
+    private fun pagerDelta(fingerDelta: Float): Float {
+        val position = pager.currentPage + pager.currentPageOffsetFraction
+        val target = layout().positionAfterDrag(position, fingerDelta)
+        return (target - position) * (pager.layoutInfo.pageSize + pager.layoutInfo.pageSpacing)
+    }
+
+    override suspend fun drag(dragPriority: MutatePriority, block: suspend DragScope.() -> Unit) {
+        pager.scroll(dragPriority) {
+            val scroll = this
+            block(object : DragScope {
+                override fun dragBy(pixels: Float) { scroll.scrollBy(pagerDelta(pixels)) }
+            })
+        }
+    }
+
+    override fun dispatchRawDelta(delta: Float) { pager.dispatchRawDelta(pagerDelta(delta)) }
 }
 
 private fun indexInSlots(slotLefts: FloatArray, slotWidths: FloatArray, worldX: Float): Int {
@@ -2702,14 +2871,6 @@ private fun indexInSlots(slotLefts: FloatArray, slotWidths: FloatArray, worldX: 
     return slotWidths.lastIndex
 }
 
-private fun activeWidthInSlots(slotWidths: FloatArray, position: Float): Float {
-    if (slotWidths.isEmpty()) return 1f
-    val clamped = position.coerceIn(0f, slotWidths.lastIndex.toFloat())
-    val lo = floor(clamped).toInt().coerceIn(0, slotWidths.lastIndex)
-    val hi = ceil(clamped).toInt().coerceIn(0, slotWidths.lastIndex)
-    return lerp(slotWidths[lo], slotWidths[hi], clamped - lo).coerceAtLeast(1f)
-}
-
 internal data class GroupPillSample(
     val scrollX: Float,
     val lensLeft: Float,
@@ -2718,10 +2879,9 @@ internal data class GroupPillSample(
     val rightFadeFraction: Float,
     val slotLefts: FloatArray,
     val slotWidths: FloatArray,
+    val totalContentWidth: Float,
 ) {
     fun indexAt(worldX: Float): Int = indexInSlots(slotLefts, slotWidths, worldX)
-
-    fun activeSlotWidthAt(position: Float): Float = activeWidthInSlots(slotWidths, position)
 }
 
 internal fun computeGroupPillLayout(
@@ -2745,92 +2905,24 @@ internal fun computeGroupPillLayout(
             lefts[0] = 0f
             return GroupPillLayout(lefts, widths, currentW, 0f)
         }
-        2 -> {
-            val w0 = naturalWidthsPx[0].coerceAtLeast(1f)
-            val w1 = naturalWidthsPx[1].coerceAtLeast(1f)
-            val r0 = (w0 / (w0 + w1)).coerceIn(0.42f, 0.58f)
-            widths[0] = currentW * r0
-            widths[1] = currentW - widths[0]
-            lefts[0] = 0f
-            lefts[1] = widths[0]
-            return GroupPillLayout(lefts, widths, currentW, 0f)
-        }
         else -> {
-            // 3+ groups compact slot sizing for pos >= 2 (3-column mode)
-            val compactWidths = FloatArray(count)
-            val compactLefts = FloatArray(count)
-            if (count == 3) {
-                val minW3 = currentW * 0.25f
-                val maxW3 = currentW * 0.40f
-                var rawSum = 0f
-                for (i in 0 until 3) {
-                    val w = naturalWidthsPx[i].coerceIn(minW3, maxW3)
-                    compactWidths[i] = w
-                    rawSum += w
-                }
-                val norm = currentW / rawSum.coerceAtLeast(1f)
-                for (i in 0 until 3) {
-                    compactWidths[i] *= norm
-                }
-            } else {
-                val minCompactW = maxOf(minCustomSlotWidthPx, restingW * 0.27f)
-                val maxCompactW = maxOf(minCompactW, restingW * 0.39f)
-                var rawSum = 0f
-                for (i in 0 until count) {
-                    val w = naturalWidthsPx[i].coerceIn(minCompactW, maxCompactW)
-                    compactWidths[i] = w
-                    rawSum += w
-                }
-                if (rawSum < currentW) {
-                    val scale = currentW / rawSum.coerceAtLeast(1f)
-                    for (i in 0 until count) {
-                        compactWidths[i] *= scale
-                    }
-                }
-            }
-            var compactCursor = 0f
-            for (i in 0 until count) {
-                compactLefts[i] = compactCursor
-                compactCursor += compactWidths[i]
-            }
-            val compactTotalW = compactCursor
-            val compactMaxScroll = (compactTotalW - currentW).coerceAtLeast(0f)
-
-            // Primary 2-column sizing for pos <= 1: index 0 & 1 occupy 100% of resting pill width.
             val w0 = naturalWidthsPx[0].coerceAtLeast(1f)
             val w1 = naturalWidthsPx[1].coerceAtLeast(1f)
             val r0 = (w0 / (w0 + w1)).coerceIn(0.42f, 0.56f)
             widths[0] = restingW * r0
             widths[1] = restingW - widths[0]
             for (i in 2 until count) {
-                widths[i] = compactWidths[i]
+                val maxWidth = (restingW * 0.54f).coerceAtLeast(1f)
+                widths[i] = naturalWidthsPx[i].coerceIn(minOf(minCustomSlotWidthPx, maxWidth), maxWidth)
             }
-
-            var totalW = widths.sum()
-            if (totalW < currentW) {
-                val expandScale = currentW / totalW.coerceAtLeast(1f)
-                for (i in 0 until count) {
-                    widths[i] *= expandScale
-                }
-                totalW = widths.sum()
-            }
-
             var cursor = 0f
             for (i in 0 until count) {
                 lefts[i] = cursor
                 cursor += widths[i]
             }
+            val totalW = cursor
             val maxScroll = (totalW - currentW).coerceAtLeast(0f)
-            return GroupPillLayout(
-                slotLefts = lefts,
-                slotWidths = widths,
-                totalContentWidth = totalW,
-                maxScroll = maxScroll,
-                compactSlotLefts = compactLefts,
-                compactSlotWidths = compactWidths,
-                compactTotalContentWidth = compactTotalW,
-                compactMaxScroll = compactMaxScroll,
-            )
+            return GroupPillLayout(lefts, widths, totalW, maxScroll)
         }
     }
 }
@@ -2840,57 +2932,36 @@ internal fun sampleGroupPillPosition(
     position: Float,
     currentInnerWidthPx: Float,
     fadeRampPx: Float,
+    twoColumnFraction: Float = if (position <= 1f) 1f else 0f,
 ): GroupPillSample {
     val count = layout.slotWidths.size
     if (count == 0) {
-        return GroupPillSample(0f, 0f, 0f, 0f, 0f, FloatArray(0), FloatArray(0))
+        return GroupPillSample(0f, 0f, 0f, 0f, 0f, FloatArray(0), FloatArray(0), 0f)
     }
     val viewW = currentInnerWidthPx.coerceAtLeast(1f)
     val clamped = position.coerceIn(0f, (count - 1).toFloat())
-    val t3col = if (count >= 3) (clamped - 1f).coerceIn(0f, 1f) else 0f
-
-    val blendedWidths = FloatArray(count)
-    val blendedLefts = FloatArray(count)
-    var cursor = 0f
-    for (i in 0 until count) {
-        val w = lerp(layout.slotWidths[i], layout.compactSlotWidths[i], t3col).coerceAtLeast(1f)
-        blendedWidths[i] = w
-        blendedLefts[i] = cursor
-        cursor += w
-    }
-    val totalW = cursor
-    val curMaxScroll = (totalW - viewW).coerceAtLeast(0f)
-
     val lo = floor(clamped).toInt().coerceIn(0, count - 1)
     val hi = ceil(clamped).toInt().coerceIn(0, count - 1)
     val t = clamped - lo
 
-    val centerLo = blendedLefts[lo] + blendedWidths[lo] * 0.5f
-    val centerHi = blendedLefts[hi] + blendedWidths[hi] * 0.5f
+    val centerLo = layout.slotLefts[lo] + layout.slotWidths[lo] * 0.5f
+    val centerHi = layout.slotLefts[hi] + layout.slotWidths[hi] * 0.5f
     val activeCenter = lerp(centerLo, centerHi, t)
-    val activeWidth = lerp(blendedWidths[lo], blendedWidths[hi], t)
+    val activeWidth = lerp(layout.slotWidths[lo], layout.slotWidths[hi], t)
         .coerceIn(1f, viewW)
 
-    fun targetScrollForSlot(index: Int): Float = when {
-        index <= 1 -> 0f
-        else -> {
-            val c = blendedLefts[index] + blendedWidths[index] * 0.5f
-            (c - viewW * 0.5f).coerceIn(0f, curMaxScroll)
-        }
-    }
-
-    val scrollX = lerp(targetScrollForSlot(lo), targetScrollForSlot(hi), t)
-        .coerceIn(0f, curMaxScroll)
+    val posTwoColMask = if (count >= 2) (1f - (clamped - 1f).coerceIn(0f, 1f)) else 0f
+    val effectiveTwoCol = twoColumnFraction.coerceIn(0f, 1f) * posTwoColMask
+    val centeredScrollX = activeCenter - viewW * 0.5f
+    val scrollX = lerp(centeredScrollX, 0f, effectiveTwoCol)
     val lensCenter = activeCenter - scrollX
     val lensLeft = (lensCenter - activeWidth * 0.5f).coerceIn(0f, (viewW - activeWidth).coerceAtLeast(0f))
 
     val ramp = fadeRampPx.coerceAtLeast(1f)
-    val leftFade = if (curMaxScroll > 2f) (scrollX / ramp).coerceIn(0f, 1f) else 0f
-    val rightFade = if (curMaxScroll > 2f && scrollX > 2f) {
-        ((curMaxScroll - scrollX) / ramp).coerceIn(0f, 1f)
-    } else {
-        0f
-    }
+    val leftOverflow = scrollX.coerceAtLeast(0f)
+    val rightOverflow = ((layout.totalContentWidth - scrollX) - viewW).coerceAtLeast(0f) * (1f - effectiveTwoCol)
+    val leftFade = (leftOverflow / ramp).coerceIn(0f, 1f)
+    val rightFade = (rightOverflow / ramp).coerceIn(0f, 1f)
 
     return GroupPillSample(
         scrollX = scrollX,
@@ -2898,24 +2969,28 @@ internal fun sampleGroupPillPosition(
         lensWidth = activeWidth,
         leftFadeFraction = leftFade,
         rightFadeFraction = rightFade,
-        slotLefts = blendedLefts,
-        slotWidths = blendedWidths,
+        slotLefts = layout.slotLefts,
+        slotWidths = layout.slotWidths,
+        totalContentWidth = layout.totalContentWidth,
     )
 }
 
 @Composable
 private fun ClampedGroupPillBar(
     groupTitles: List<String>,
+    naturalWidthsPx: FloatArray,
     restingInnerWidthPx: Float,
-    pagerWidthPx: Float,
-    latestPagerState: androidx.compose.foundation.pager.PagerState,
+    pagerState: PagerState,
     selectedPositionProvider: () -> Float,
     backdrop: Backdrop,
+    controls: OverviewControlColors,
     ink: Color,
     unselectedTabInk: Color,
     isDarkTheme: Boolean,
+    isSwitching: Boolean,
+    expansion: () -> Float,
+    pillInteractions: MutableInteractionSource,
     isTabInteracting: Boolean,
-    onInteractingChange: (Boolean) -> Unit,
     onScrubbingChange: (Boolean) -> Unit,
     onAnimateToPage: (Int) -> Unit,
     onOpenMenu: () -> Unit,
@@ -2924,36 +2999,31 @@ private fun ClampedGroupPillBar(
 ) {
     val count = groupTitles.size.coerceAtLeast(1)
     val density = LocalDensity.current
-    val scope = rememberCoroutineScope()
-    val textMeasurer = rememberTextMeasurer()
-
-    val slotLabelStyle = remember {
-        TextStyle(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-    }
-    val horizontalTextPadPx = with(density) { 18.dp.toPx() }
-    val minSlotFloorPx = with(density) { 48.dp.toPx() }
     val minCustomSlotWidthPx = with(density) { 64.dp.toPx() }
     val fadeRampPx = with(density) { 26.dp.toPx() }
     val maxEdgeFadePx = with(density) { 22.dp.toPx() }
     val hInset = 4.dp
-    val vInset = 4.dp
+    val vInset = 1.dp
     val hInsetPx = with(density) { hInset.toPx() }
     val vInsetPx = with(density) { vInset.toPx() }
 
-    val naturalWidthsPx = remember(groupTitles, density) {
-        FloatArray(groupTitles.size) { idx ->
-            val measured = textMeasurer.measure(
-                text = groupTitles[idx],
-                style = slotLabelStyle,
-                maxLines = 1,
-            ).size.width.toFloat()
-            (measured + horizontalTextPadPx).coerceAtLeast(minSlotFloorPx)
+    val latestExpansion by rememberUpdatedState(expansion)
+    val restAtLeadingPair by remember(pagerState) {
+        derivedStateOf {
+            latestExpansion() < 0.06f && pagerState.targetPage < 2 &&
+                pagerState.currentPage + pagerState.currentPageOffsetFraction <= 1.001f
         }
     }
+    val twoColSpring = remember { LiquidKitSpring.swiftUI(0.34f, 0.86f).spec }
+    val twoColFractionState = animateFloatAsState(
+        targetValue = if (count == 2 || (count > 2 && !isSwitching && restAtLeadingPair)) 1f else 0f,
+        animationSpec = twoColSpring,
+        label = "GroupPillTwoColMode",
+    )
 
-    val isPagerDragging by remember(latestPagerState) {
+    val isPagerDragging by remember(pagerState) {
         derivedStateOf {
-            latestPagerState.isScrollInProgress && abs(latestPagerState.currentPageOffsetFraction) > 0.008f
+            pagerState.isScrollInProgress && abs(pagerState.currentPageOffsetFraction) > 0.008f
         }
     }
     val liftSpring = remember { LiquidKitSpring.swiftUI(0.28f, 0.82f).spec }
@@ -2967,14 +3037,10 @@ private fun ClampedGroupPillBar(
         label = "GroupPillCapsuleLift",
     )
 
-    LiquidKitGlassSurface(
-        backdrop = backdrop,
-        shape = CircleShape,
-        modifier = modifier,
-    ) {
-        BoxWithConstraints(
-            modifier = Modifier.fillMaxSize(),
-        ) {
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth().height(50.dp)) {
+            Spacer(Modifier.fillMaxSize().background(controls.track, CircleShape)
+                .border(0.6.dp, controls.trackOutline, CircleShape))
             val pillWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
             val currentInnerWidthPx = (pillWidthPx - hInsetPx * 2f).coerceAtLeast(1f)
             val layout = remember(naturalWidthsPx, restingInnerWidthPx, currentInnerWidthPx, minCustomSlotWidthPx) {
@@ -2986,14 +3052,38 @@ private fun ClampedGroupPillBar(
                 )
             }
             val latestLayout by rememberUpdatedState(layout)
-            val latestInnerWidthPx by rememberUpdatedState(currentInnerWidthPx)
-            val lastSampleRef = remember { arrayOfNulls<GroupPillSample>(1) }
-
-            val capsuleFillColor = if (isDarkTheme) {
-                Color.White.copy(alpha = lerp(0.16f, 0.22f, liftFraction))
-            } else {
-                Color.Black.copy(alpha = lerp(0.085f, 0.115f, liftFraction))
+            val sample by remember(layout, currentInnerWidthPx, selectedPositionProvider) {
+                derivedStateOf {
+                    sampleGroupPillPosition(
+                        layout, selectedPositionProvider(), currentInnerWidthPx, fadeRampPx, twoColFractionState.value,
+                    )
+                }
             }
+            val dragState = remember(pagerState) { GroupPillDragState(pagerState) { latestLayout } }
+            val snapSpring = remember { LiquidKitSpring.swiftUI(0.33f, 0.94f).spec }
+            var dragSession by remember { mutableIntStateOf(0) }
+            val latestOpenMenu by rememberUpdatedState(onOpenMenu)
+            val latestAnimateToPage by rememberUpdatedState(onAnimateToPage)
+            val latestHoverTick by rememberUpdatedState(onHoverTick)
+            val activateGroup: (Int) -> Unit = { index ->
+                if (!pagerState.isScrollInProgress && index == pagerState.settledPage) {
+                    latestOpenMenu()
+                } else {
+                    latestHoverTick()
+                    latestAnimateToPage(index)
+                }
+            }
+            val latestActivateGroup by rememberUpdatedState(activateGroup)
+            val latestSample by rememberUpdatedState({ sample })
+            LaunchedEffect(isTabInteracting, pagerState) {
+                if (isTabInteracting) {
+                    snapshotFlow { pagerState.currentPage }.drop(1).collect { latestHoverTick() }
+                }
+            }
+
+            val lift = liftFraction.coerceIn(0f, 1f)
+            val capsuleFillColor = lerpColor(controls.selection, Color.White, 0.08f * lift)
+
             val borderBrush = remember(isDarkTheme) {
                 Brush.verticalGradient(
                     colors = if (isDarkTheme) {
@@ -3005,8 +3095,8 @@ private fun ClampedGroupPillBar(
                     } else {
                         listOf(
                             Color.White.copy(alpha = 0.72f),
-                            Color.White.copy(alpha = 0.08f),
-                            Color.White.copy(alpha = 0.30f),
+                            Color(0x669799A2),
+                            Color(0x77787A85),
                         )
                     },
                 )
@@ -3016,107 +3106,44 @@ private fun ClampedGroupPillBar(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(count, restingInnerWidthPx) {
-                        val touchSlop = viewConfiguration.touchSlop
-                        val longPressTimeout = viewConfiguration.longPressTimeoutMillis
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
-                            if (down.isConsumed) return@awaitEachGesture
-                            val lastSample = lastSampleRef[0]
-                            val scrollAtDown = lastSample?.scrollX ?: 0f
-                            val hitIndex = lastSample?.indexAt(down.position.x - hInsetPx + scrollAtDown)
-                                ?: latestLayout.indexAt(down.position.x - hInsetPx + scrollAtDown)
-                            val vt = VelocityTracker()
-                            vt.addPosition(down.uptimeMillis, down.position)
-                            var totalDx = 0f
-                            var movedPastSlop = false
-                            var longPressTriggered = false
-                            var releasedCleanly = false
-                            var lastHoverTab = hitIndex
-                            val longPressJob = scope.launch {
-                                delay(longPressTimeout)
-                                if (!movedPastSlop) {
-                                    longPressTriggered = true
-                                    onOpenMenu()
-                                }
-                            }
+                    .draggable(
+                        state = dragState,
+                        orientation = Orientation.Horizontal,
+                        enabled = count > 1,
+                        interactionSource = pillInteractions,
+                        startDragImmediately = false,
+                        onDragStarted = {
+                            dragSession++
+                            onScrubbingChange(true)
+                        },
+                        onDragStopped = { velocity ->
+                            val session = dragSession
+                            val position = pagerState.currentPage + pagerState.currentPageOffsetFraction
+                            val projected = latestLayout.positionAfterDrag(position, velocity * 0.14f)
+                            val target = (position + (projected - position).coerceIn(-0.45f, 0.45f))
+                                .roundToInt().coerceIn(0, count - 1)
                             try {
-                                down.consume()
-                                while (true) {
-                                    val event = awaitPointerEvent(PointerEventPass.Initial)
-                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                    if (!change.pressed) {
-                                        releasedCleanly = true
-                                        change.consume()
-                                        break
-                                    }
-                                    if (change.isConsumed || longPressTriggered) break
-                                    val dx = change.positionChange().x
-                                    totalDx += dx
-                                    vt.addPosition(change.uptimeMillis, change.position)
-                                    if (!movedPastSlop && abs(totalDx) > touchSlop) {
-                                        movedPastSlop = true
-                                        longPressJob.cancel()
-                                        onInteractingChange(true)
-                                    }
-                                    if (movedPastSlop && dx != 0f && count > 1) {
-                                        val pageSpanPx = (
-                                            latestPagerState.layoutInfo.pageSize +
-                                                latestPagerState.layoutInfo.pageSpacing
-                                            ).toFloat().coerceAtLeast(pagerWidthPx)
-                                        val curPos = (latestPagerState.currentPage + latestPagerState.currentPageOffsetFraction)
-                                            .coerceIn(0f, (count - 1).toFloat())
-                                        val slotW = lastSampleRef[0]?.activeSlotWidthAt(curPos)
-                                            ?: latestLayout.activeSlotWidthAt(curPos)
-                                        val deltaPages = dx / slotW
-                                        val targetPos = (curPos + deltaPages).coerceIn(0f, (count - 1).toFloat())
-                                        val clampedDelta = targetPos - curPos
-                                        if (abs(clampedDelta) > 0.0002f) {
-                                            latestPagerState.dispatchRawDelta(clampedDelta * pageSpanPx)
-                                        }
-                                        val hoverTab = targetPos.roundToInt().coerceIn(0, count - 1)
-                                        if (hoverTab != lastHoverTab) {
-                                            lastHoverTab = hoverTab
-                                            onHoverTick()
-                                        }
-                                    }
-                                    change.consume()
-                                }
+                                pagerState.animateScrollToPage(target, animationSpec = snapSpring)
                             } finally {
-                                longPressJob.cancel()
-                                if (movedPastSlop) {
-                                    onInteractingChange(false)
-                                    val curPos = (latestPagerState.currentPage + latestPagerState.currentPageOffsetFraction)
-                                        .coerceIn(0f, (count - 1).toFloat())
-                                    val vx = vt.calculateVelocity().x
-                                    val slotW = lastSampleRef[0]?.activeSlotWidthAt(curPos)
-                                        ?: latestLayout.activeSlotWidthAt(curPos)
-                                    val velocityBias = (vx * 0.14f / slotW).coerceIn(-0.45f, 0.45f)
-                                    val target = (curPos + velocityBias).roundToInt().coerceIn(0, count - 1)
-                                    onAnimateToPage(target)
-                                } else if (releasedCleanly && !longPressTriggered) {
-                                    onScrubbingChange(false)
-                                    if (hitIndex == latestPagerState.currentPage) {
-                                        if (!latestPagerState.isScrollInProgress) {
-                                            onOpenMenu()
-                                        }
-                                    } else {
-                                        onHoverTick()
-                                        onAnimateToPage(hitIndex)
-                                    }
-                                }
+                                if (session == dragSession) onScrubbingChange(false)
                             }
-                        }
+                        },
+                    )
+                    .pointerInput(pagerState, hInsetPx) {
+                        detectTapGestures(
+                            onLongPress = { latestOpenMenu() },
+                            onTap = { tap ->
+                                val hit = latestSample()
+                                val worldX = tap.x - hInsetPx + hit.scrollX
+                                if (worldX in 0f..hit.totalContentWidth) {
+                                    latestActivateGroup(hit.indexAt(worldX))
+                                }
+                            },
+                        )
                     },
             ) {
                 val capsuleModifier = Modifier
                     .layout { measurable, constraints ->
-                        val sample = sampleGroupPillPosition(
-                            layout = latestLayout,
-                            position = selectedPositionProvider(),
-                            currentInnerWidthPx = latestInnerWidthPx,
-                            fadeRampPx = fadeRampPx,
-                        )
                         val wPx = sample.lensWidth.roundToInt().coerceAtLeast(1)
                         val hPx = (constraints.maxHeight - (vInsetPx * 2f).roundToInt()).coerceAtLeast(1)
                         val placeable = measurable.measure(Constraints.fixed(wPx, hPx))
@@ -3162,12 +3189,6 @@ private fun ClampedGroupPillBar(
                     .padding(horizontal = hInset, vertical = vInset)
                     .clipToBounds()
                     .graphicsLayer {
-                        val sample = sampleGroupPillPosition(
-                            layout = latestLayout,
-                            position = selectedPositionProvider(),
-                            currentInnerWidthPx = latestInnerWidthPx,
-                            fadeRampPx = fadeRampPx,
-                        )
                         compositingStrategy = if (
                             sample.leftFadeFraction > 0.01f || sample.rightFadeFraction > 0.01f
                         ) {
@@ -3178,12 +3199,6 @@ private fun ClampedGroupPillBar(
                     }
                     .drawWithContent {
                         drawContent()
-                        val sample = sampleGroupPillPosition(
-                            layout = latestLayout,
-                            position = selectedPositionProvider(),
-                            currentInnerWidthPx = latestInnerWidthPx,
-                            fadeRampPx = fadeRampPx,
-                        )
                         val lFade = sample.leftFadeFraction
                         val rFade = sample.rightFadeFraction
                         if ((lFade > 0.01f || rFade > 0.01f) && size.width > maxEdgeFadePx * 2f) {
@@ -3209,14 +3224,20 @@ private fun ClampedGroupPillBar(
                     content = {
                         groupTitles.forEachIndexed { idx, title ->
                             Box(
-                                modifier = Modifier.padding(horizontal = 6.dp),
+                                modifier = Modifier
+                                    .semantics {
+                                        role = Role.Tab
+                                        selected = pagerState.currentPage == idx
+                                        onClick { latestActivateGroup(idx); true }
+                                    }
+                                    .padding(horizontal = 6.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 BasicText(
                                     text = title,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    style = slotLabelStyle,
+                                    style = GroupLabelStyle,
                                     color = ColorProducer {
                                         val dist = abs(idx - selectedPositionProvider()).coerceIn(0f, 1f)
                                         lerpColor(ink, unselectedTabInk, dist)
@@ -3229,13 +3250,6 @@ private fun ClampedGroupPillBar(
                 ) { measurables, constraints ->
                     val stripW = constraints.maxWidth.coerceAtLeast(1)
                     val stripH = constraints.maxHeight.coerceAtLeast(1)
-                    val sample = sampleGroupPillPosition(
-                        layout = latestLayout,
-                        position = selectedPositionProvider(),
-                        currentInnerWidthPx = latestInnerWidthPx,
-                        fadeRampPx = fadeRampPx,
-                    )
-                    lastSampleRef[0] = sample
                     val itemCount = minOf(measurables.size, sample.slotWidths.size)
                     val placeables = Array(itemCount) { i ->
                         val slotW = sample.slotWidths[i].roundToInt().coerceAtLeast(1)

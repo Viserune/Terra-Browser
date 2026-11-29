@@ -1,5 +1,8 @@
 package com.terra.browser.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
@@ -66,7 +69,6 @@ import io.liquidkit.LiquidKitOpacitySlider
 import io.liquidkit.LiquidKitSegmentedPicker
 import io.liquidkit.LiquidKitSheetCloseButton
 import io.liquidkit.LiquidKitSheetDetent
-import io.liquidkit.LiquidKitStepper
 import io.liquidkit.LiquidKitSwipeBackStyle
 import io.liquidkit.LiquidKitSymbol
 import io.liquidkit.LiquidKitTextField
@@ -409,6 +411,10 @@ private fun SearchAndStartPage(
     accentBlue: Color,
     onNavigate: (SettingsRoute) -> Unit,
 ) {
+    val background = LocalStartBackground.current
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) background.select(uri)
+    }
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(18.dp),
@@ -430,6 +436,16 @@ private fun SearchAndStartPage(
                 },
                 tint = Color(0xFF34C759),
             )
+        }
+
+        LiquidKitListSection(title = "起始页背景") {
+            actionRow(
+                title = if (background.artwork == null) "选择背景照片" else "更换背景照片",
+                onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+            )
+            if (background.artwork != null) {
+                actionRow(title = "恢复默认背景", onClick = background::reset)
+            }
         }
 
         LiquidKitListSection(title = "起始页") {
@@ -819,18 +835,8 @@ private fun WebAndReadingPage(
         verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
         LiquidKitListSection(title = "当前标签页显示") {
-            row(inset = true, separatorStart = 16.dp) {
-                LiquidKitStepper(
-                    label = "当前页面缩放",
-                    value = tab.pageZoom,
-                    onChange = { next ->
-                        state.updateTab(tab.id) { it.copy(pageZoom = next) }
-                        state.persist()
-                    },
-                    range = 50..200,
-                    tint = accentBlue,
-                    colors = colors,
-                )
+            if (!tab.isStartPage) row(inset = true, separatorStart = 16.dp) {
+                WebsiteZoomSetting(state, accentBlue, colors)
             }
             row(inset = true, separatorStart = 16.dp) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

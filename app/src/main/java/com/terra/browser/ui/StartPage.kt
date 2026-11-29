@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,16 +24,20 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -40,11 +45,15 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
@@ -52,6 +61,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -75,6 +85,7 @@ import io.liquidkit.liquidKitContextMenu
 import io.liquidkit.liquidKitTypography
 import io.liquidkit.rememberLiquidKitBackdrop
 import io.liquidkit.rememberLiquidKitMenuState
+import kotlin.math.roundToInt
 
 private sealed interface StartPageContextTarget {
     data class Favorite(val item: FavoriteItem) : StartPageContextTarget
@@ -84,6 +95,49 @@ private sealed interface StartPageContextTarget {
 private val StartPageTileShape = RoundedCornerShape(18.dp)
 private val StartPageIconShape = RoundedCornerShape(16.dp)
 private val StartPageCardShape = RoundedCornerShape(20.dp)
+
+@Composable
+internal fun StartPageCardPreview(
+    state: TerraBrowserState,
+    profile: BrowserLayoutProfile,
+    isPrivate: Boolean,
+    viewport: Size,
+    tabId: String?,
+    chromeTopPadding: Dp,
+    contentOffset: (() -> Float)? = null,
+) {
+    val position = tabId?.let(state.startPagePositions::get)
+    val previewList = key(tabId, position) {
+        rememberLazyListState(position?.index ?: 0, position?.offset ?: 0)
+    }
+    StartPage(
+        state = state,
+        listState = previewList,
+        topExtraPadding = chromeTopPadding,
+        onOpenUrl = {},
+        onOpenUrlInNewTab = {},
+        onOpenReadingList = {},
+        onOpenPrivacyReport = {},
+        layoutProfile = profile,
+        isPrivateOverride = isPrivate,
+        isPreview = true,
+        previewContentOffset = contentOffset,
+        modifier = Modifier.fillMaxSize().layout { measurable, constraints ->
+            val pageWidth = viewport.width.roundToInt().coerceAtLeast(1)
+            val scale = constraints.maxWidth.toFloat() / pageWidth
+            val heightToFill = if (scale > 0f) (constraints.maxHeight / scale).roundToInt() else 0
+            val pageHeight = maxOf(viewport.height.roundToInt(), heightToFill, 1)
+            val page = measurable.measure(Constraints.fixed(pageWidth, pageHeight))
+            layout(constraints.maxWidth, constraints.maxHeight) {
+                page.placeWithLayer(0, 0) {
+                    transformOrigin = TransformOrigin(0f, 0f)
+                    scaleX = scale
+                    scaleY = scale
+                }
+            }
+        },
+    )
+}
 
 @Composable
 fun StartPage(
@@ -99,13 +153,14 @@ fun StartPage(
     onScrollFractionChange: ((Float) -> Unit)? = null,
     isPreview: Boolean = false,
     isPrivateOverride: Boolean? = null,
+    previewContentOffset: (() -> Float)? = null,
+    listState: LazyListState = rememberLazyListState(),
 ) {
     val isDark = liquidKitAppearance().dark
     val colors = liquidKitColors(isDark)
     val isPrivate = isPrivateOverride ?: state.activeGroup.isPrivate
     val clipboard = LocalClipboardManager.current
     val density = LocalDensity.current
-    val listState = rememberLazyListState()
     val scrollRampPx = with(density) { 28.dp.toPx() }.coerceAtLeast(1f)
 
     LaunchedEffect(listState, scrollRampPx, onScrollFractionChange) {
@@ -116,39 +171,13 @@ fun StartPage(
         }.collect { cb(it) }
     }
 
-    val topBg by animateColorAsState(
-        targetValue = when {
-            isPrivate -> Color(0xFF1A1B1F)
-            isDark -> Color(0xFF141820)
-            else -> Color(0xFFF3F5FA)
-        },
-        animationSpec = tween(220),
-        label = "StartTopBg",
-    )
-    val midBg by animateColorAsState(
-        targetValue = when {
-            isPrivate -> Color(0xFF141518)
-            isDark -> Color(0xFF111318)
-            else -> Color(0xFFEEF1F7)
-        },
-        animationSpec = tween(220),
-        label = "StartMidBg",
-    )
-    val botBg by animateColorAsState(
-        targetValue = when {
-            isPrivate -> Color(0xFF101114)
-            isDark -> Color(0xFF0E1014)
-            else -> Color(0xFFE7ECF5)
-        },
-        animationSpec = tween(220),
-        label = "StartBotBg",
-    )
-    val bgBrush = remember(topBg, midBg, botBg) {
-        Brush.verticalGradient(listOf(topBg, midBg, botBg))
-    }
-
+    val photo = LocalStartBackground.current.artwork
     val cardBg by animateColorAsState(
-        targetValue = if (isDark || isPrivate) Color.White.copy(alpha = 0.085f) else Color.White.copy(alpha = 0.78f),
+        targetValue = when {
+            !isDark && !isPrivate -> Color.White.copy(alpha = 0.78f)
+            photo != null -> Color(0xDB232429)
+            else -> Color.White.copy(alpha = 0.085f)
+        },
         animationSpec = tween(220),
         label = "StartCardBg",
     )
@@ -167,6 +196,9 @@ fun StartPage(
         animationSpec = tween(220),
         label = "StartSecondaryInk",
     )
+    val lightPhotoText = photo?.wantsLightText(isDark || isPrivate) == true
+    val headingInk = if (lightPhotoText) Color.White else primaryInk
+    val headingDetail = if (lightPhotoText) Color.White.copy(alpha = 0.86f) else secondaryInk
     val accentBlue = Color(0xFF0A84FF)
 
     val favCols = if (layoutProfile == BrowserLayoutProfile.PHONE_PORTRAIT) 4 else 6
@@ -237,27 +269,32 @@ fun StartPage(
     }
 
     val startBackdrop = rememberLiquidKitBackdrop()
+    val previewTopPx = if (isPreview) {
+        WindowInsets.statusBars.union(WindowInsets.displayCutout).getTop(density) + with(density) { topExtraPadding.toPx() }
+    } else 0f
 
     val startPageBody: @Composable () -> Unit = {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .then(if (!isPreview) Modifier.liquidKitBackdrop(startBackdrop) else Modifier)
-                .background(bgBrush),
+        StartPageBackdrop(
+            dark = isDark || isPrivate,
+            blurred = false,
+            modifier = Modifier.fillMaxSize()
+                .then(if (!isPreview) Modifier.liquidKitBackdrop(startBackdrop) else Modifier),
         )
         LazyColumn(
             state = listState,
             userScrollEnabled = !isPreview,
             modifier = Modifier
                 .fillMaxSize()
-                .then(
-                    if (!isPreview) Modifier.statusBarsPadding().displayCutoutPadding() else Modifier,
-                ),
+                .then(if (isPreview) Modifier.graphicsLayer {
+                    translationY = (previewContentOffset?.invoke() ?: 0f) - previewTopPx
+                } else Modifier)
+                .statusBarsPadding()
+                .displayCutoutPadding(),
             horizontalAlignment = Alignment.CenterHorizontally,
             contentPadding = PaddingValues(
                 start = horizontalPad,
                 end = horizontalPad,
-                top = 14.dp + if (isPreview) 0.dp else topExtraPadding,
+                top = 14.dp + topExtraPadding,
                 bottom = bottomClearance,
             ),
             verticalArrangement = Arrangement.spacedBy(if (layoutProfile == BrowserLayoutProfile.PHONE_LANDSCAPE) 18.dp else 22.dp),
@@ -305,8 +342,8 @@ fun StartPage(
                     } else {
                         null
                     },
-                    primaryInk = primaryInk,
-                    secondaryInk = secondaryInk,
+                    primaryInk = headingInk,
+                    secondaryInk = headingDetail,
                     interactive = !isPreview,
                     onAction = { state.showAllFavorites = !state.showAllFavorites },
                 )
@@ -364,7 +401,7 @@ fun StartPage(
                                     ) {
                                         FavoriteTile(
                                             item = fav,
-                                            primaryInk = primaryInk,
+                                            primaryInk = headingInk,
                                             menuState = contextMenuState,
                                             interactive = !isPreview,
                                             onPrepareContext = { contextTarget = StartPageContextTarget.Favorite(fav) },
@@ -391,8 +428,8 @@ fun StartPage(
                 SectionHeaderRow(
                     title = "隐私报告",
                     actionLabel = "详情",
-                    primaryInk = primaryInk,
-                    secondaryInk = secondaryInk,
+                    primaryInk = headingInk,
+                    secondaryInk = headingDetail,
                     interactive = !isPreview,
                     onAction = onOpenPrivacyReport,
                 )
@@ -448,8 +485,8 @@ fun StartPage(
                     SectionHeaderRow(
                         title = "阅读列表",
                         actionLabel = "全部显示",
-                        primaryInk = primaryInk,
-                        secondaryInk = secondaryInk,
+                        primaryInk = headingInk,
+                        secondaryInk = headingDetail,
                         interactive = !isPreview,
                         onAction = onOpenReadingList,
                     )

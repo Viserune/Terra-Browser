@@ -3,7 +3,9 @@ package com.terra.browser.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -25,8 +27,10 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -38,13 +42,16 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.tappableElement
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -106,8 +113,10 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
@@ -131,6 +140,7 @@ import com.terra.browser.webview.TerraWebViewPool
 import io.liquidkit.LiquidKitAnchoredMenuHost
 import io.liquidkit.LiquidKitBorderlessButton
 import io.liquidkit.LiquidKitContextMenuHost
+import io.liquidkit.LiquidKitVariant
 import io.liquidkit.LiquidKitGlassSurface
 import io.liquidkit.LiquidKitHaptic
 import io.liquidkit.LiquidKitIconButton
@@ -154,6 +164,7 @@ import io.liquidkit.rememberLiquidKitBackdrop
 import io.liquidkit.rememberLiquidKitHaptics
 import io.liquidkit.rememberLiquidKitMenuState
 import io.liquidkit.rememberLiquidKitPopoverAnchorState
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -167,6 +178,19 @@ internal fun safariDockGlassTint(isDark: Boolean, isPrivate: Boolean): Color = w
     isPrivate -> Color(0xFF1C1E26).copy(alpha = 0.72f)
     isDark -> Color(0xFF1A1C23).copy(alpha = 0.66f)
     else -> Color(0xFFF7F8FC).copy(alpha = 0.58f)
+}
+
+@Composable
+private fun minimizedAddressWidth(tab: BrowserTab, isPrivate: Boolean): Dp {
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val label = if (tab.isStartPage) "起始页" else tab.host.ifBlank { tab.url }
+    val hasIcon = !tab.isStartPage && (isPrivate || tab.url.startsWith("https://", ignoreCase = true))
+    return remember(label, hasIcon, measurer, density) {
+        val style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        val width = measurer.measure(label, style, maxLines = 1).size.width
+        with(density) { width.toDp() } + 36.dp + if (hasIcon) 18.dp else 0.dp
+    }
 }
 
 internal fun dynamicRoundedCornerShape(
@@ -214,10 +238,40 @@ internal fun AnchoredGlassMenuOverlay(
         submenuTint = glassTint,
         rootOverlay = { behind ->
             if (menuState.expanded && items.isNotEmpty()) {
-                val reveal = remember { Animatable(0f) }
+                val anchorPlacement = remember { Animatable(0f) }
+                val anchorScale = remember { Animatable(if (showScrim) 1.05f else 1f) }
+                val scrimFocus = remember { Animatable(0f) }
+                val menuReveal = remember { Animatable(0f) }
                 LaunchedEffect(menuState.expanded) {
-                    reveal.snapTo(0f)
-                    reveal.animateTo(1f, LiquidKitSpring.swiftUI(0.28f, 0.84f).spec)
+                    anchorPlacement.snapTo(0f)
+                    anchorScale.snapTo(if (showScrim) 1.05f else 1f)
+                    scrimFocus.snapTo(0f)
+                    menuReveal.snapTo(0f)
+                    coroutineScope {
+                        launch {
+                            anchorPlacement.animateTo(1f, spring(dampingRatio = 0.78f, stiffness = 420f))
+                        }
+                        launch {
+                            anchorScale.animateTo(
+                                targetValue = if (showScrim) 1.028f else 1f,
+                                animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
+                            )
+                        }
+                        if (showScrim) {
+                            launch {
+                                delay(16L)
+                                scrimFocus.animateTo(1f, tween(200, easing = FastOutSlowInEasing))
+                            }
+                            launch {
+                                delay(50L)
+                                menuReveal.animateTo(1f, spring(dampingRatio = 0.83f, stiffness = 560f))
+                            }
+                        } else {
+                            launch {
+                                menuReveal.animateTo(1f, LiquidKitSpring.swiftUI(0.28f, 0.84f).spec)
+                            }
+                        }
+                    }
                 }
                 val menuMetrics = liquidKitMenuMetrics()
                 val statusTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
@@ -229,21 +283,34 @@ internal fun AnchoredGlassMenuOverlay(
                 BoxWithConstraints(
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .drawBehind {
-                                if (showScrim) {
-                                    val p = reveal.value.coerceIn(0f, 1f)
+                    val scrimShape = remember { { RectangleShape } }
+                    val dismissOverlayModifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTapGestures { menuState.dismiss() }
+                        }
+                    if (showScrim) {
+                        Box(
+                            modifier = dismissOverlayModifier.drawBackdrop(
+                                backdrop = behind,
+                                shape = scrimShape,
+                                effects = {
+                                    val r = (12.dp * scrimFocus.value.coerceIn(0f, 1f)).toPx()
+                                    if (r > 0.5f) blur(r, androidx.compose.ui.graphics.TileMode.Clamp)
+                                },
+                                highlight = null,
+                                shadow = null,
+                                onDrawSurface = {
+                                    val p = scrimFocus.value.coerceIn(0f, 1f)
                                     if (p > 0.001f) {
                                         drawRect(Color.Black.copy(alpha = scrimMaxAlpha * p))
                                     }
-                                }
-                            }
-                            .pointerInput(Unit) {
-                                detectTapGestures { menuState.dismiss() }
-                            },
-                    )
+                                },
+                            ),
+                        )
+                    } else {
+                        Box(modifier = dismissOverlayModifier)
+                    }
                     val safeLeftDp = cutoutLeftDp + 12.dp
                     val safeRightDp = (maxWidth - cutoutRightDp - 12.dp).coerceAtLeast(safeLeftDp + 180.dp)
                     val safeTopDp = statusTopDp + 10.dp
@@ -281,19 +348,21 @@ internal fun AnchoredGlassMenuOverlay(
                     val destTop = rawTop.coerceIn(safeTopDp, (safeBottomDp - menuH).coerceAtLeast(safeTopDp))
 
                     if (liftedAnchorContent != null && anchorBoundsInRoot != null) {
+                        val shiftPx = with(density) { (if (fromBottom) -4.dp else 4.dp).toPx() }
                         Box(
                             modifier = Modifier
                                 .align(AbsoluteAlignment.TopLeft)
                                 .absoluteOffset(x = anchorLeftDp, y = anchorTopDp)
                                 .size(width = anchorWidthDp, height = anchorHeightDp)
                                 .graphicsLayer {
-                                    val p = reveal.value.coerceIn(0f, 1f)
-                                    val ls = lerp(1f, 1.022f, p)
+                                    val p = anchorPlacement.value.coerceIn(0f, 1f)
+                                    val ls = anchorScale.value
                                     scaleX = ls
                                     scaleY = ls
+                                    translationY = lerp(0f, shiftPx, p)
                                 },
                         ) {
-                            liftedAnchorContent(1f)
+                            liftedAnchorContent(anchorPlacement.value.coerceIn(0f, 1f))
                         }
                     }
 
@@ -312,9 +381,9 @@ internal fun AnchoredGlassMenuOverlay(
                             .absoluteOffset(x = destLeft, y = destTop)
                             .size(width = menuW, height = menuH)
                             .graphicsLayer {
-                                val p = reveal.value.coerceIn(0f, 1f)
+                                val p = menuReveal.value.coerceIn(0f, 1f)
                                 alpha = p
-                                val s = lerp(0.86f, 1f, p)
+                                val s = lerp(0.85f, 1f, p)
                                 scaleX = s
                                 scaleY = s
                                 transformOrigin = TransformOrigin(menuOriginX, menuOriginY)
@@ -424,12 +493,13 @@ internal fun SelectedAddressPillPreview(
 fun SafariTopAddressBar(
     state: TerraBrowserState,
     pool: TerraWebViewPool,
+    collapseState: State<Float>,
     backdrop: Backdrop,
     alphaFactorProvider: () -> Float,
     tabSwipeFractionProvider: () -> Float,
-    onBarDragStart: () -> Unit,
+    onBarDragStart: (Float) -> Unit,
     onBarDragDelta: (dx: Float, dy: Float) -> Unit,
-    onBarDragEnd: (velocityX: Float, velocityY: Float) -> Unit,
+    onBarDragEnd: (Velocity?) -> Unit,
     onOpenNewTab: () -> Unit,
     modifier: Modifier = Modifier,
     onBarTouchDown: () -> Unit = {},
@@ -469,11 +539,6 @@ fun SafariTopAddressBar(
 
     val openMenuExclusively: (io.liquidkit.LiquidKitMenuState) -> Unit = remember { { } }
 
-    val collapseState = animateFloatAsState(
-        targetValue = if (state.isToolbarMinimized) 1f else 0f,
-        animationSpec = LiquidKitSpring.swiftUI(0.36f, 0.86f).spec,
-        label = "TopBarCollapse",
-    )
     val latestAlphaFactor by rememberUpdatedState(alphaFactorProvider)
     val latestSwipeFraction by rememberUpdatedState(tabSwipeFractionProvider)
     val showAdjacent by remember { derivedStateOf { abs(latestSwipeFraction()) > 0.004f } }
@@ -507,7 +572,7 @@ fun SafariTopAddressBar(
         val miniPillWidthPx = with(density) { (maxWidth * 0.56f).coerceAtMost(280.dp).toPx() }
         val fullPillHeightPx = with(density) { 48.dp.toPx() }
         val miniPillHeightPx = with(density) { 34.dp.toPx() }
-        val gapPx = with(density) { 12.dp.toPx() }
+        val gapPx = with(density) { AddressSwipeGap.toPx() }
         val currentStepPx: () -> Float = {
             val c = collapseState.value.coerceIn(0f, 1f)
             lerp(fullPillWidthPx, miniPillWidthPx, c) + gapPx
@@ -565,7 +630,7 @@ fun SafariTopAddressBar(
                         collapse = 0f,
                         onBarDragStart = onBarDragStart,
                         onBarDragDelta = { dx, _ -> onBarDragDelta(dx, 0f) },
-                        onBarDragEnd = { vx, _ -> onBarDragEnd(vx, 0f) },
+                        onBarDragEnd = onBarDragEnd,
                         onBarTouchDown = onBarTouchDown,
                         enableOverviewPullUpProvider = { false },
                         ink = colors.ink,
@@ -596,9 +661,8 @@ fun SafariTopAddressBar(
                                 secondary = colors.secondary,
                                 collapse = collapseState.value,
                                 collapseProvider = { collapseState.value },
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .graphicsLayer { translationX = swipeTxProvider() + delta * currentStepPx() },
+                                swipeOffsetPx = { swipeTxProvider() + delta * currentStepPx() },
+                                modifier = Modifier.fillMaxSize(),
                             )
                         }
                     }
@@ -612,19 +676,21 @@ fun SafariTopAddressBar(
 fun SafariBottomDock(
     state: TerraBrowserState,
     pool: TerraWebViewPool,
+    collapseState: State<Float>,
     backdrop: Backdrop,
     alphaFactorProvider: () -> Float,
     editProgressProvider: () -> Float,
     tabSwipeFractionProvider: () -> Float,
     isDraggingToOverviewProvider: () -> Boolean = { false },
     layoutProfile: BrowserLayoutProfile = BrowserLayoutProfile.PHONE_PORTRAIT,
-    onBarDragStart: () -> Unit,
+    onBarDragStart: (Float) -> Unit,
     onBarDragDelta: (dx: Float, dy: Float) -> Unit,
-    onBarDragEnd: (velocityX: Float, velocityY: Float) -> Unit,
+    onBarDragEnd: (Velocity?) -> Unit,
     onOpenOverview: () -> Unit,
     onOpenNewTab: () -> Unit,
     modifier: Modifier = Modifier,
     onBarTouchDown: () -> Unit = {},
+    onControlsPositioned: (LayoutCoordinates) -> Unit = {},
 ) {
     val tab = state.activeTab
     val isDark = liquidKitAppearance().dark || state.activeGroup.isPrivate
@@ -677,12 +743,9 @@ fun SafariBottomDock(
                 state.showBanner("已拷贝链接")
             }
             picked.key == "close_current" -> {
-                pool.evictTab(currentTab.id)
                 state.closeTab(currentTab.id)
             }
             picked.key == "close_all" -> {
-                val ids = state.tabsInGroup(state.activeGroup.id).map { it.id }
-                ids.forEach { pool.evictTab(it) }
                 state.closeAllTabsInGroup(state.activeGroup.id)
             }
             picked.key.startsWith("switch_grp:") -> state.selectGroup(picked.key.removePrefix("switch_grp:"))
@@ -812,11 +875,13 @@ fun SafariBottomDock(
         }
     }
 
-    val newTabQuickMenuItems = remember {
-        listOf(
-            LiquidKitMenuItem("new_tab", "新建标签页", symbol = LiquidKitSymbol.Add),
-            LiquidKitMenuItem("new_private_tab", "新建无痕浏览标签页", symbol = LiquidKitSymbol.Filter),
-        )
+    val newTabQuickMenuItems by remember(state) {
+        derivedStateOf {
+            listOf(
+                LiquidKitMenuItem("new_tab", "新建标签页", symbol = LiquidKitSymbol.Add),
+                LiquidKitMenuItem("new_private_tab", "新建无痕浏览标签页", symbol = LiquidKitSymbol.Filter),
+            ) + recentlyClosedMenuItems(state, afterActions = true)
+        }
     }
     val newTabQuickMenuState = rememberLiquidKitMenuState { picked ->
         when (picked.key) {
@@ -826,6 +891,7 @@ fun SafariBottomDock(
                 state.selectGroup(privateId)
                 state.createTab(groupId = privateId, url = "", select = true)
             }
+            else -> if (picked.key.startsWith("reopen:")) state.reopenClosedTab(picked.key.removePrefix("reopen:"))
         }
     }
 
@@ -852,16 +918,15 @@ fun SafariBottomDock(
     }
     val openMenuExclusively: (io.liquidkit.LiquidKitMenuState) -> Unit = remember { { } }
 
-    val dockSpring = remember { LiquidKitSpring.swiftUI(0.36f, 0.86f) }
-    val collapseState = animateFloatAsState(
-        targetValue = if (state.isToolbarMinimized) 1f else 0f,
-        animationSpec = dockSpring.spec,
-        label = "DockCollapse",
-    )
     val latestAlphaFactor by rememberUpdatedState(alphaFactorProvider)
     val latestEditProgress by rememberUpdatedState(editProgressProvider)
     val latestSwipeFraction by rememberUpdatedState(tabSwipeFractionProvider)
     val latestDragging by rememberUpdatedState(isDraggingToOverviewProvider)
+    val dockVisible by remember(state) {
+        derivedStateOf {
+            latestAlphaFactor() > 0.008f || latestEditProgress() > 0.005f || state.isAddressEditing || latestDragging()
+        }
+    }
 
     val showAdjacent by remember { derivedStateOf { abs(latestSwipeFraction()) > 0.004f } }
     val swipeDelta by remember { derivedStateOf { if (latestSwipeFraction() < 0f) +1 else -1 } }
@@ -882,12 +947,7 @@ fun SafariBottomDock(
         modifier = modifier
             .fillMaxWidth()
             .layout { measurable, constraints ->
-                val effectiveAlpha = latestAlphaFactor().coerceIn(0f, 1f)
-                val visible = effectiveAlpha > 0.008f ||
-                    latestEditProgress() > 0.005f ||
-                    state.isAddressEditing ||
-                    latestDragging()
-                if (!visible) {
+                if (!dockVisible) {
                     layout(0, 0) {}
                 } else {
                     val placeable = measurable.measure(constraints)
@@ -932,18 +992,29 @@ fun SafariBottomDock(
             height = veilMaxHeight,
             alpha = 1f,
             isDark = isDark,
+            tintBackground = layoutProfile != BrowserLayoutProfile.PHONE_PORTRAIT ||
+                state.tabBarMode != TabBarMode.COMPACT,
             alphaProvider = veilAlphaProvider,
             heightScaleProvider = veilScaleYProvider,
             modifier = Modifier.align(Alignment.BottomCenter),
         )
 
+        val floatingBottomBar = layoutProfile == BrowserLayoutProfile.PHONE_PORTRAIT &&
+            state.tabBarMode != TabBarMode.TOP && !state.isToolbarHidden
+        val navigationInsets = WindowInsets.navigationBars
+        val tappableInsets = WindowInsets.tappableElement
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
+                .then(
+                    if (floatingBottomBar) Modifier
+                        .windowInsetsPadding(navigationInsets.only(WindowInsetsSides.Horizontal))
+                        .consumeWindowInsets(navigationInsets.only(WindowInsetsSides.Bottom))
+                    else Modifier.navigationBarsPadding(),
+                )
                 .displayCutoutPadding()
                 .imePadding()
-                .padding(horizontal = 14.dp)
+                .padding(horizontal = if (layoutProfile == BrowserLayoutProfile.PHONE_PORTRAIT && state.tabBarMode == TabBarMode.COMPACT) 32.dp else 14.dp)
                 .layout { measurable, constraints ->
                     val c = collapseState.value.coerceIn(0f, 1f)
                     val padVPx = if (layoutProfile == BrowserLayoutProfile.PHONE_LANDSCAPE) {
@@ -951,11 +1022,17 @@ fun SafariBottomDock(
                     } else {
                         lerp(12.dp.roundToPx(), 4.dp.roundToPx(), c)
                     }
+                    val bottomPx = if (floatingBottomBar) lerp(
+                        navigationInsets.getBottom(this) + 12.dp.roundToPx(),
+                        maxOf(14.dp.roundToPx(), tappableInsets.getBottom(this) + 4.dp.roundToPx()),
+                        c,
+                    ) else padVPx
                     val placeable = measurable.measure(constraints.copy(minHeight = 0))
-                    layout(placeable.width, placeable.height + padVPx * 2) {
+                    layout(placeable.width, placeable.height + padVPx + bottomPx) {
                         placeable.placeRelative(0, padVPx)
                     }
-                },
+                }
+                .onGloballyPositioned(onControlsPositioned),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -1034,6 +1111,13 @@ fun SafariBottomDock(
                             modifier = Modifier.fillMaxWidth(),
                             contentAlignment = Alignment.Center,
                         ) {
+                            val compactInk = if (isDark) Color.White else Color.Black
+                            val opacity = liquidKitAppearance().opacity
+                            val compactTint = if (isDark) {
+                                Color(0xFF151519).copy(alpha = 0.09f + 0.15f * opacity)
+                            } else {
+                                Color.White.copy(alpha = 0.52f * opacity)
+                            }
                             val compactFadeSpec = remember { LiquidKitSpring.swiftUI(0.22f, 0.9f).spec }
                             val compactBackAlphaState = animateFloatAsState(
                                 targetValue = if (quickTabsMenuState.expanded || pageMenuState.expanded) 0f else 1f,
@@ -1098,16 +1182,18 @@ fun SafariBottomDock(
                                         backHistoryMenuState.expanded) &&
                                         backHistoryItems.isNotEmpty()
                                     val backTapOnly = sideButtonsInteractive && tab.canGoBack && backHistoryItems.isEmpty()
-                                    LiquidKitIconButton(
+                                    LiquidKitGlassSurface(
                                         onClick = {
                                             if (sideButtonsInteractive && tab.canGoBack) {
                                                 pool.goBack(tab.id)
                                             }
                                         },
                                         backdrop = backdrop,
-                                        size = 48.dp,
-                                        isInteractive = sideButtonsInteractive && tab.canGoBack,
-                                        modifier = Modifier
+                                        shape = CircleShape,
+                                        variant = LiquidKitVariant.Clear,
+                                        tint = compactTint,
+                                        interactive = sideButtonsInteractive && tab.canGoBack,
+                                        modifier = Modifier.size(48.dp)
                                             .graphicsLayer {
                                                 scaleX = backScaleState.value
                                                 scaleY = backScaleState.value
@@ -1136,8 +1222,8 @@ fun SafariBottomDock(
                                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                             TerraSymbolIcon(
                                                 symbol = LiquidKitSymbol.Back,
-                                                tint = if (tab.canGoBack) colors.ink else colors.secondary.copy(alpha = 0.42f),
-                                                modifier = Modifier.size(19.dp),
+                                                tint = if (tab.canGoBack) compactInk else compactInk.copy(alpha = 0.25f),
+                                                modifier = Modifier.size(38.dp),
                                             )
                                         }
                                     }
@@ -1181,14 +1267,16 @@ fun SafariBottomDock(
                                         animationSpec = LiquidKitSpring.swiftUI(0.22f, 0.82f).spec,
                                         label = "CompactTabsScale",
                                     )
-                                    LiquidKitIconButton(
+                                    LiquidKitGlassSurface(
                                         onClick = {
                                             if (sideButtonsInteractive) onOpenOverview()
                                         },
                                         backdrop = backdrop,
-                                        size = 48.dp,
-                                        isInteractive = sideButtonsInteractive,
-                                        modifier = Modifier
+                                        shape = CircleShape,
+                                        variant = LiquidKitVariant.Clear,
+                                        tint = compactTint,
+                                        interactive = sideButtonsInteractive,
+                                        modifier = Modifier.size(48.dp)
                                             .graphicsLayer {
                                                 scaleX = tabsScaleState.value
                                                 scaleY = tabsScaleState.value
@@ -1212,25 +1300,25 @@ fun SafariBottomDock(
                                     ) {
                                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                             SafariTabsIcon(
-                                                color = colors.ink,
-                                                modifier = Modifier.size(20.dp),
+                                                color = compactInk,
+                                                modifier = Modifier.size(26.dp),
                                             )
                                         }
                                     }
                                 }
                             }
 
-                            val fullCenterWidthPx = with(density) { (maxWidth - 116.dp).coerceAtLeast(160.dp).toPx() }
-                            val miniWidthPx = with(density) { (maxWidth * 0.50f).coerceAtLeast(164.dp).toPx() }
+                            val fullCenterWidthPx = with(density) { (maxWidth - 112.dp).coerceIn(minOf(120.dp, maxWidth), maxWidth).toPx() }
+                            val naturalMiniWidth = minimizedAddressWidth(tab, state.activeGroup.isPrivate)
+                            val miniWidthPx = with(density) { naturalMiniWidth.toPx().coerceAtMost(fullCenterWidthPx) }
                             val fullCenterHeightPx = with(density) { 48.dp.toPx() }
-                            val miniHeightPx = with(density) { 34.dp.toPx() }
-                            val gapPx = with(density) { 12.dp.toPx() }
+                            val miniHeightPx = with(density) { 32.dp.toPx() }
+                            val gapPx = with(density) { AddressSwipeGap.toPx() }
                             val currentStepPx: () -> Float = {
                                 val c = collapseState.value.coerceIn(0f, 1f)
                                 lerp(fullCenterWidthPx, miniWidthPx, c) + gapPx
                             }
                             val swipeTxProvider: () -> Float = { latestSwipeFraction() * currentStepPx() }
-                            val compactTint = safariDockGlassTint(isDark, state.activeGroup.isPrivate)
 
                             val compactPillAnchor = rememberLiquidKitPopoverAnchorState()
                             Box(
@@ -1250,7 +1338,7 @@ fun SafariBottomDock(
                                     items = addressLongPressItems,
                                     backdrop = backdrop,
                                     anchorBoundsProvider = { compactPillAnchor.boundsInRoot },
-                                    ink = colors.ink,
+                                    ink = compactInk,
                                     isDark = isDark,
                                     centerHorizontally = true,
                                     showScrim = true,
@@ -1260,7 +1348,7 @@ fun SafariBottomDock(
                                             tab = tab,
                                             isPrivate = state.activeGroup.isPrivate,
                                             collapse = collapseState.value,
-                                            ink = colors.ink,
+                                            ink = compactInk,
                                             secondary = colors.secondary,
                                             isDark = isDark,
                                             progress = progress,
@@ -1287,12 +1375,13 @@ fun SafariBottomDock(
                                             onBarDragEnd = onBarDragEnd,
                                             onBarTouchDown = onBarTouchDown,
                                             enableOverviewPullUpProvider = { collapseState.value < 0.5f },
-                                            ink = colors.ink,
+                                            ink = compactInk,
                                             secondary = colors.secondary,
                                             accentBlue = accentBlue,
                                             pillHeight = 48.dp,
                                             innerPill = false,
                                             surfaceTint = compactTint,
+                                            surfaceVariant = LiquidKitVariant.Clear,
                                             swipeTxPx = 0f,
                                             collapseProvider = { collapseState.value },
                                             swipeTxPxProvider = swipeTxProvider,
@@ -1311,13 +1400,13 @@ fun SafariBottomDock(
                                                     backdrop = backdrop,
                                                     innerPill = false,
                                                     surfaceTint = compactTint,
-                                                    ink = colors.ink,
+                                                    surfaceVariant = LiquidKitVariant.Clear,
+                                                    ink = compactInk,
                                                     secondary = colors.secondary,
                                                     collapse = 0f,
                                                     collapseProvider = { collapseState.value },
-                                                    modifier = Modifier
-                                                        .fillMaxSize()
-                                                        .graphicsLayer { translationX = swipeTxProvider() + delta * currentStepPx() },
+                                                    swipeOffsetPx = { swipeTxProvider() + delta * currentStepPx() },
+                                                    modifier = Modifier.fillMaxSize(),
                                                 )
                                             }
                                         }
@@ -1333,10 +1422,8 @@ fun SafariBottomDock(
                             contentAlignment = Alignment.BottomCenter,
                         ) {
                             val maxWidthPx = with(density) { maxWidth.toPx() }
-                            val miniOuterWidthPx = maxOf(
-                                maxWidthPx * 0.50f,
-                                with(density) { 172.dp.toPx() },
-                            ).coerceAtMost(maxWidthPx)
+                            val naturalMiniWidth = minimizedAddressWidth(tab, state.activeGroup.isPrivate)
+                            val miniOuterWidthPx = with(density) { naturalMiniWidth.toPx().coerceAtMost(maxWidthPx) }
                             val bottomDockChromeAlphaState = animateFloatAsState(
                                 targetValue = if (pageMenuState.expanded) 0f else 1f,
                                 animationSpec = LiquidKitSpring.swiftUI(0.22f, 0.9f).spec,
@@ -1381,13 +1468,13 @@ fun SafariBottomDock(
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     val bottomPillAnchor = rememberLiquidKitPopoverAnchorState()
-                                    val gap12Px = with(density) { 12.dp.toPx() }
+                                    val addressGapPx = with(density) { AddressSwipeGap.toPx() }
                                     val padHFullPx = with(density) { 10.dp.toPx() }
                                     val padHMiniPx = with(density) { 5.dp.toPx() }
                                     val padVFullPx = with(density) { 8.dp.toPx() }
                                     val padVMiniPx = with(density) { 2.dp.toPx() }
                                     val pillHFullPx = with(density) { 46.dp.toPx() }
-                                    val pillHMiniPx = with(density) { 30.dp.toPx() }
+                                    val pillHMiniPx = with(density) { 28.dp.toPx() }
                                     val spacingFullPx = with(density) { 7.dp.toPx() }
                                     val iconsHFullPx = with(density) { 42.dp.toPx() }
 
@@ -1433,7 +1520,7 @@ fun SafariBottomDock(
                                                 .clipToBounds(),
                                         ) {
                                             val pillSlotWidthPx = with(density) { maxWidth.toPx() }
-                                            val pillStepPx = pillSlotWidthPx + gap12Px
+                                            val pillStepPx = pillSlotWidthPx + addressGapPx
                                             val swipeTxProvider: () -> Float = { latestSwipeFraction() * pillStepPx }
 
                                             AddressPillSurface(
@@ -1480,9 +1567,8 @@ fun SafariBottomDock(
                                                         collapse = collapseState.value,
                                                         collapseProvider = { collapseState.value },
                                                         tintAlphaProvider = innerTintAlphaProvider,
-                                                        modifier = Modifier
-                                                            .fillMaxSize()
-                                                            .graphicsLayer { translationX = swipeTxProvider() + delta * pillStepPx },
+                                                        swipeOffsetPx = { swipeTxProvider() + delta * pillStepPx },
+                                                        modifier = Modifier.fillMaxSize(),
                                                     )
                                                 }
                                             }
@@ -1658,9 +1744,9 @@ private fun PhoneLandscapeBar(
     secondary: Color,
     accentBlue: Color,
     isDark: Boolean,
-    onBarDragStart: () -> Unit,
+    onBarDragStart: (Float) -> Unit,
     onBarDragDelta: (dx: Float, dy: Float) -> Unit,
-    onBarDragEnd: (velocityX: Float, velocityY: Float) -> Unit,
+    onBarDragEnd: (Velocity?) -> Unit,
     onOpenOverview: () -> Unit,
     onOpenNewTab: () -> Unit,
     onBarTouchDown: () -> Unit = {},
@@ -1697,7 +1783,7 @@ private fun PhoneLandscapeBar(
         val miniCenterWidthPx = with(density) { 220.dp.coerceAtMost(safeMaxDp).toPx() }
         val pillFullHeightPx = with(density) { 46.dp.toPx() }
         val pillMiniHeightPx = with(density) { 34.dp.toPx() }
-        val gap12Px = with(density) { 12.dp.toPx() }
+        val addressGapPx = with(density) { AddressSwipeGap.toPx() }
 
         LiquidKitGlassSurface(
             backdrop = backdrop,
@@ -1818,7 +1904,7 @@ private fun PhoneLandscapeBar(
                         .fillMaxSize()
                         .clipToBounds(),
                 ) {
-                    val pillStepPx = with(density) { maxWidth.toPx() } + gap12Px
+                    val pillStepPx = with(density) { maxWidth.toPx() } + addressGapPx
                     val swipeTxProvider: () -> Float = { swipeFractionProvider() * pillStepPx }
 
                     AddressPillSurface(
@@ -1863,9 +1949,8 @@ private fun PhoneLandscapeBar(
                                 secondary = secondary,
                                 collapse = collapseState.value,
                                 collapseProvider = { collapseState.value },
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .graphicsLayer { translationX = swipeTxProvider() + delta * pillStepPx },
+                                swipeOffsetPx = { swipeTxProvider() + delta * pillStepPx },
+                                modifier = Modifier.fillMaxSize(),
                             )
                         }
                     }
@@ -1960,6 +2045,25 @@ private fun PhoneLandscapeBar(
     }
 }
 
+internal val AddressSwipeGap = 40.dp
+
+private fun Modifier.addressSwipeSlot(offsetPx: () -> Float): Modifier = layout { measurable, constraints ->
+    val slot = constraints.maxWidth
+    val offset = offsetPx().roundToInt().coerceIn(-slot, slot)
+    val visible = slot - abs(offset)
+    if (visible == 0) {
+        layout(slot, constraints.minHeight) {}
+    } else {
+        val pill = measurable.measure(constraints.copy(minWidth = visible, maxWidth = visible))
+        layout(slot, pill.height) { pill.place(offset.coerceAtLeast(0), 0) }
+    }
+}
+
+private fun Modifier.addressSwipeContent(offsetPx: () -> Float) = graphicsLayer {
+    val visibleFraction = size.width / (size.width + abs(offsetPx())).coerceAtLeast(1f)
+    alpha = ((visibleFraction - 0.58f) / 0.37f).coerceIn(0f, 1f)
+}
+
 @Composable
 internal fun AdjacentSwipePill(
     adjacentTab: BrowserTab?,
@@ -1967,9 +2071,11 @@ internal fun AdjacentSwipePill(
     backdrop: Backdrop,
     innerPill: Boolean,
     surfaceTint: Color,
+    surfaceVariant: LiquidKitVariant = LiquidKitVariant.Regular,
     ink: Color,
     secondary: Color,
     collapse: Float,
+    swipeOffsetPx: () -> Float,
     modifier: Modifier = Modifier,
     collapseProvider: () -> Float = { collapse },
     tintAlphaProvider: (() -> Float)? = null,
@@ -1977,7 +2083,6 @@ internal fun AdjacentSwipePill(
     val isStart = adjacentTab?.isStartPage != false
     val isCompactTitle by remember { derivedStateOf { collapseProvider() > 0.5f } }
     val label = when {
-        adjacentTab == null -> "新建标签页"
         isStart -> if (isCompactTitle) "起始页" else "搜索或输入网站"
         else -> adjacentTab.host.ifBlank { adjacentTab.url }
     }
@@ -1985,11 +2090,13 @@ internal fun AdjacentSwipePill(
     val sideWidthFullPx = with(density) { 40.dp.toPx() }
     val padFullPx = with(density) { 6.dp.toPx() }
     val padMiniPx = with(density) { 2.dp.toPx() }
+    val sideReveal = { (1f - abs(swipeOffsetPx()) / sideWidthFullPx).coerceIn(0f, 1f) }
 
     val innerContent: @Composable () -> Unit = {
         Row(
             modifier = Modifier
                 .fillMaxSize()
+                .addressSwipeContent(swipeOffsetPx)
                 .layout { measurable, constraints ->
                     val c = collapseProvider().coerceIn(0f, 1f)
                     val ph = lerp(padFullPx, padMiniPx, c).roundToInt()
@@ -2005,7 +2112,7 @@ internal fun AdjacentSwipePill(
                 modifier = Modifier
                     .layout { measurable, _ ->
                         val c = collapseProvider().coerceIn(0f, 1f)
-                        val wPx = lerp(sideWidthFullPx, 0f, c).roundToInt()
+                        val wPx = (lerp(sideWidthFullPx, 0f, c) * sideReveal()).roundToInt()
                         if (wPx <= 1) {
                             layout(0, 0) {}
                         } else {
@@ -2014,7 +2121,7 @@ internal fun AdjacentSwipePill(
                         }
                     }
                     .graphicsLayer {
-                        alpha = (1f - collapseProvider().coerceIn(0f, 1f) * 1.8f).coerceIn(0f, 1f)
+                        alpha = (1f - collapseProvider().coerceIn(0f, 1f) * 1.8f).coerceIn(0f, 1f) * sideReveal()
                     },
                 contentAlignment = Alignment.Center,
             ) {
@@ -2031,14 +2138,14 @@ internal fun AdjacentSwipePill(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier.graphicsLayer {
-                        val s = lerp(1f, 12.5f / 15f, collapseProvider().coerceIn(0f, 1f))
+                        val s = lerp(1f, 12f / 15f, collapseProvider().coerceIn(0f, 1f))
                         scaleX = s
                         scaleY = s
                     },
                 ) {
                     if (isPrivate && !isStart) {
                         SafariPrivateMaskIcon(color = secondary, modifier = Modifier.size(13.dp))
-                    } else if (!isStart && adjacentTab?.url?.startsWith("https://", ignoreCase = true) == true) {
+                    } else if (!isStart && adjacentTab.url.startsWith("https://", ignoreCase = true)) {
                         SafariLockIcon(color = secondary, modifier = Modifier.size(12.dp))
                     }
                     BasicText(
@@ -2057,7 +2164,7 @@ internal fun AdjacentSwipePill(
                 modifier = Modifier
                     .layout { measurable, _ ->
                         val c = collapseProvider().coerceIn(0f, 1f)
-                        val wPx = lerp(sideWidthFullPx, 0f, c).roundToInt()
+                        val wPx = (lerp(sideWidthFullPx, 0f, c) * sideReveal()).roundToInt()
                         if (wPx <= 1) {
                             layout(0, 0) {}
                         } else {
@@ -2066,7 +2173,7 @@ internal fun AdjacentSwipePill(
                         }
                     }
                     .graphicsLayer {
-                        alpha = (1f - collapseProvider().coerceIn(0f, 1f) * 1.8f).coerceIn(0f, 1f)
+                        alpha = (1f - collapseProvider().coerceIn(0f, 1f) * 1.8f).coerceIn(0f, 1f) * sideReveal()
                     },
                 contentAlignment = Alignment.Center,
             ) {
@@ -2082,6 +2189,7 @@ internal fun AdjacentSwipePill(
     if (innerPill) {
         Box(
             modifier = modifier
+                .addressSwipeSlot(swipeOffsetPx)
                 .clip(CircleShape)
                 .drawBehind {
                     val a = (surfaceTint.alpha * (tintAlphaProvider?.invoke() ?: 1f)).coerceIn(0f, 1f)
@@ -2097,8 +2205,9 @@ internal fun AdjacentSwipePill(
         LiquidKitGlassSurface(
             backdrop = backdrop,
             shape = CircleShape,
+            variant = surfaceVariant,
             tint = surfaceTint,
-            modifier = modifier,
+            modifier = modifier.addressSwipeSlot(swipeOffsetPx),
         ) {
             innerContent()
         }
@@ -2119,9 +2228,9 @@ internal fun AddressPillSurface(
     pageMenuItems: List<LiquidKitMenuItem>,
     addressLongPressMenuState: io.liquidkit.LiquidKitMenuState,
     collapse: Float,
-    onBarDragStart: () -> Unit,
+    onBarDragStart: (Float) -> Unit,
     onBarDragDelta: (dx: Float, dy: Float) -> Unit,
-    onBarDragEnd: (velocityX: Float, velocityY: Float) -> Unit,
+    onBarDragEnd: (Velocity?) -> Unit,
     enableOverviewPullUpProvider: () -> Boolean = { true },
     ink: Color,
     secondary: Color,
@@ -2129,6 +2238,7 @@ internal fun AddressPillSurface(
     pillHeight: Dp,
     innerPill: Boolean,
     surfaceTint: Color,
+    surfaceVariant: LiquidKitVariant = LiquidKitVariant.Regular,
     swipeTxPx: Float = 0f,
     modifier: Modifier = Modifier,
     collapseProvider: () -> Float = { collapse },
@@ -2149,6 +2259,7 @@ internal fun AddressPillSurface(
     val latestOnBarDragEnd by rememberUpdatedState(onBarDragEnd)
     val latestOnBeforeOpenMenu by rememberUpdatedState(onBeforeOpenMenu)
     val latestOnBarTouchDown by rememberUpdatedState(onBarTouchDown)
+    val latestDirection by rememberUpdatedState(LocalLayoutDirection.current)
 
     val isCompactTitle by remember { derivedStateOf { collapseProvider() > 0.5f } }
     val sideControlsInteractive by remember {
@@ -2165,6 +2276,7 @@ internal fun AddressPillSurface(
     val sideWidthFullPx = with(density) { 40.dp.toPx() }
     val padFullPx = with(density) { 6.dp.toPx() }
     val padMiniPx = with(density) { 2.dp.toPx() }
+    val sideReveal = { (1f - abs(swipeTxPxProvider()) / sideWidthFullPx).coerceIn(0f, 1f) }
 
     var isHoldingCenter by remember { mutableStateOf(false) }
     LaunchedEffect(pageMenuState.expanded) {
@@ -2187,11 +2299,10 @@ internal fun AddressPillSurface(
             .onGloballyPositioned { pillCoords = it }
             .pointerInput(Unit) {
                 awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    if (down.isConsumed || pageMenuState.expanded || addressLongPressMenuState.expanded) {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    if (pageMenuState.expanded || addressLongPressMenuState.expanded) {
                         return@awaitEachGesture
                     }
-                    latestOnBarTouchDown()
                     val curCollapse = latestCollapseProvider().coerceIn(0f, 1f)
                     val curSideEdgePx = if (curCollapse >= 0.5f) {
                         0f
@@ -2200,14 +2311,18 @@ internal fun AddressPillSurface(
                     }
                     val inCenter = curCollapse >= 0.5f ||
                         down.position.x in curSideEdgePx..(size.width - curSideEdgePx)
-                    if (inCenter) {
-                        isHoldingCenter = true
+                    val startsOnPageMenu = !inCenter && when (latestDirection) {
+                        LayoutDirection.Ltr -> down.position.x < curSideEdgePx
+                        LayoutDirection.Rtl -> down.position.x > size.width - curSideEdgePx
                     }
+                    if (down.isConsumed && !startsOnPageMenu) return@awaitEachGesture
+                    latestOnBarTouchDown()
                     fun toRoot(local: Offset): Offset {
                         val c = pillCoords
                         return if (c != null && c.isAttached) c.localToRoot(local) else local
                     }
                     var prevRootPos = toRoot(down.position)
+                    var lastMotionMillis = down.uptimeMillis
                     val slop = viewConfiguration.touchSlop * 0.60f
                     val vt = VelocityTracker()
                     vt.addPosition(down.uptimeMillis, prevRootPos)
@@ -2220,7 +2335,11 @@ internal fun AddressPillSurface(
 
                     val holdJob = if (inCenter) {
                         scope.launch {
-                            delay(360L)
+                            delay(65L)
+                            if (isActive && gestureActive && mode == 0) {
+                                isHoldingCenter = true
+                            }
+                            delay(295L)
                             if (isActive && gestureActive && mode == 0) {
                                 mode = 4
                                 isHoldingCenter = false
@@ -2237,16 +2356,27 @@ internal fun AddressPillSurface(
                         while (true) {
                             val event = awaitPointerEvent(PointerEventPass.Initial)
                             val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                            if (event.changes.any { it.id != down.id && it.pressed }) {
-                                gestureActive = false
-                                holdJob?.cancel()
-                                isHoldingCenter = false
+                            if (event.changes.any { it.id != down.id && it.pressed }) break
+                            // The page menu owns the tap and hold, then releases its pointer once it moves past slop.
+                            if (change.isConsumed) {
+                                if (startsOnPageMenu && mode == 0 && change.pressed && !pageMenuState.expanded) continue
+                                break
                             }
+                            if (pageMenuState.expanded) break
+                            val curRootPos = toRoot(change.position)
+                            val delta = curRootPos - prevRootPos
+                            prevRootPos = curRootPos
                             if (!change.pressed) {
                                 gestureActive = false
                                 holdJob?.cancel()
                                 isHoldingCenter = false
-                                val vel = vt.calculateVelocity()
+                                if (dragStarted && delta != Offset.Zero) {
+                                    latestOnBarDragDelta(delta.x, if (mode == 2) delta.y else 0f)
+                                }
+                                vt.addPosition(change.uptimeMillis, curRootPos)
+                                val vel = if (change.uptimeMillis - lastMotionMillis > 80L && delta == Offset.Zero) {
+                                    Velocity.Zero
+                                } else vt.calculateVelocity()
                                 if (mode == 1 || mode == 2 || mode == 4) {
                                     change.consume()
                                 }
@@ -2261,18 +2391,16 @@ internal fun AddressPillSurface(
                                     }
                                     1 -> {
                                         endedCleanly = true
-                                        latestOnBarDragEnd(vel.x, 0f)
+                                        latestOnBarDragEnd(Velocity(vel.x, 0f))
                                     }
                                     2 -> {
                                         endedCleanly = true
-                                        latestOnBarDragEnd(vel.x, vel.y)
+                                        latestOnBarDragEnd(vel)
                                     }
                                 }
                                 break
                             }
-                            val curRootPos = toRoot(change.position)
-                            val delta = curRootPos - prevRootPos
-                            prevRootPos = curRootPos
+                            if (delta != Offset.Zero) lastMotionMillis = change.uptimeMillis
                             vt.addPosition(change.uptimeMillis, curRootPos)
                             totalDx += delta.x
                             totalDy += delta.y
@@ -2291,9 +2419,9 @@ internal fun AddressPillSurface(
                                     val firstFrame = !dragStarted
                                     if (firstFrame) {
                                         dragStarted = true
-                                        latestOnBarDragStart()
+                                        latestOnBarDragStart(size.width.toFloat())
                                         change.consume()
-                                        latestOnBarDragDelta(totalDx * 0.5f, 0f)
+                                        latestOnBarDragDelta(totalDx, 0f)
                                     } else {
                                         val upgradeUpThresholdPx = maxOf(
                                             with(density) { 24.dp.toPx() },
@@ -2313,9 +2441,9 @@ internal fun AddressPillSurface(
                                     val firstFrame = !dragStarted
                                     if (firstFrame) {
                                         dragStarted = true
-                                        latestOnBarDragStart()
+                                        latestOnBarDragStart(0f)
                                         change.consume()
-                                        latestOnBarDragDelta(totalDx * 0.4f, totalDy * 0.5f)
+                                        latestOnBarDragDelta(totalDx, totalDy)
                                     } else {
                                         change.consume()
                                         latestOnBarDragDelta(delta.x, delta.y)
@@ -2329,7 +2457,7 @@ internal fun AddressPillSurface(
                         holdJob?.cancel()
                         isHoldingCenter = false
                         if (dragStarted && !endedCleanly) {
-                            latestOnBarDragEnd(0f, 0f)
+                            latestOnBarDragEnd(null)
                         }
                     }
                 }
@@ -2351,19 +2479,23 @@ internal fun AddressPillSurface(
         ) {
             val holdScaleState = animateFloatAsState(
                 targetValue = when {
-                    addressLongPressMenuState.expanded -> 1.02f
-                    isHoldingCenter -> 0.975f
+                    addressLongPressMenuState.expanded -> 1.028f
+                    isHoldingCenter -> 1.05f
                     else -> 1f
                 },
-                animationSpec = LiquidKitSpring.swiftUI(0.24f, 0.82f).spec,
+                animationSpec = if (isHoldingCenter && !addressLongPressMenuState.expanded) {
+                    spring(dampingRatio = 0.92f, stiffness = 170f)
+                } else {
+                    LiquidKitSpring.swiftUI(0.24f, 0.82f).spec
+                },
                 label = "PillHoldScale",
             )
             val isHttps = !tab.isStartPage && tab.url.startsWith("https://", ignoreCase = true)
             val pillCornerDp = if (pillHeight >= 48.dp) 24.dp else 20.dp
             val sourcePillModifier = Modifier
                 .fillMaxSize()
+                .addressSwipeSlot(swipeTxPxProvider)
                 .graphicsLayer {
-                    translationX = swipeTxPxProvider()
                     val hs = holdScaleState.value
                     scaleX = hs
                     scaleY = hs
@@ -2388,6 +2520,7 @@ internal fun AddressPillSurface(
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
+                        .addressSwipeContent(swipeTxPxProvider)
                         .layout { measurable, constraints ->
                             val c = collapseProvider().coerceIn(0f, 1f)
                             val ph = lerp(padFullPx, padMiniPx, c).roundToInt()
@@ -2405,11 +2538,15 @@ internal fun AddressPillSurface(
                         animationSpec = LiquidKitSpring.swiftUI(0.20f, 0.82f).spec,
                         label = "TuneScale",
                     )
+                    val preparePageMenu = {
+                        triggerHaptic(LiquidKitHaptic.SelectionTick)
+                        latestOnBeforeOpenMenu(pageMenuState)
+                    }
                     Box(
                         modifier = Modifier
                             .layout { measurable, constraints ->
                                 val c = collapseProvider().coerceIn(0f, 1f)
-                                val wPx = lerp(sideWidthFullPx, 0f, c).roundToInt()
+                                val wPx = (lerp(sideWidthFullPx, 0f, c) * sideReveal()).roundToInt()
                                 val hPx = if (constraints.hasBoundedHeight && constraints.maxHeight > 0) {
                                     constraints.maxHeight
                                 } else {
@@ -2424,7 +2561,7 @@ internal fun AddressPillSurface(
                             }
                             .graphicsLayer {
                                 val c = collapseProvider().coerceIn(0f, 1f)
-                                alpha = (1f - c * 1.8f).coerceIn(0f, 1f)
+                                alpha = (1f - c * 1.8f).coerceIn(0f, 1f) * sideReveal()
                                 scaleX = tuneScaleState.value
                                 scaleY = tuneScaleState.value
                             }
@@ -2432,11 +2569,7 @@ internal fun AddressPillSurface(
                                 if (pageMenuTriggerActive && pageMenuItems.isNotEmpty()) {
                                     Modifier.liquidKitMenuTrigger(
                                         state = pageMenuState,
-                                        activation = LiquidKitMenuActivation.Press,
-                                        beforeOpen = {
-                                            triggerHaptic(LiquidKitHaptic.SelectionTick)
-                                            latestOnBeforeOpenMenu(pageMenuState)
-                                        },
+                                        beforeOpen = preparePageMenu,
                                         onHoldChange = { tunePressed = it },
                                     )
                                 } else {
@@ -2459,7 +2592,7 @@ internal fun AddressPillSurface(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                             modifier = Modifier.graphicsLayer {
-                                val s = lerp(1f, 12.5f / 15f, collapseProvider().coerceIn(0f, 1f))
+                                val s = lerp(1f, 12f / 15f, collapseProvider().coerceIn(0f, 1f))
                                 scaleX = s
                                 scaleY = s
                             },
@@ -2502,7 +2635,7 @@ internal fun AddressPillSurface(
                         modifier = Modifier
                             .layout { measurable, constraints ->
                                 val c = collapseProvider().coerceIn(0f, 1f)
-                                val wPx = lerp(sideWidthFullPx, 0f, c).roundToInt()
+                                val wPx = (lerp(sideWidthFullPx, 0f, c) * sideReveal()).roundToInt()
                                 val hPx = if (constraints.hasBoundedHeight && constraints.maxHeight > 0) {
                                     constraints.maxHeight
                                 } else {
@@ -2517,7 +2650,7 @@ internal fun AddressPillSurface(
                             }
                             .graphicsLayer {
                                 val c = collapseProvider().coerceIn(0f, 1f)
-                                alpha = (1f - c * 1.8f).coerceIn(0f, 1f)
+                                alpha = (1f - c * 1.8f).coerceIn(0f, 1f) * sideReveal()
                             },
                     ) {
                         TerraSymbolIcon(
@@ -2549,6 +2682,7 @@ internal fun AddressPillSurface(
                 LiquidKitGlassSurface(
                     backdrop = backdrop,
                     shape = CircleShape,
+                    variant = surfaceVariant,
                     tint = surfaceTint,
                     modifier = sourcePillModifier,
                     content = pillContent,
@@ -2609,10 +2743,13 @@ internal fun SafariBottomProgressiveBlur(
     height: Dp,
     alpha: Float,
     isDark: Boolean,
+    tintBackground: Boolean,
     modifier: Modifier = Modifier,
     alphaProvider: () -> Float = { alpha },
     heightScaleProvider: () -> Float = { 1f },
 ) {
+    val latestAlpha by rememberUpdatedState(alphaProvider)
+    val visible by remember { derivedStateOf { latestAlpha() > 0.01f } }
     val baseColor = if (isDark) Color(0xFF0A0C10) else Color.White
     val tintBrush = remember(isDark) {
         Brush.verticalGradient(
@@ -2635,8 +2772,7 @@ internal fun SafariBottomProgressiveBlur(
             .fillMaxWidth()
             .height(height)
             .layout { measurable, constraints ->
-                val a = alphaProvider().coerceIn(0f, 1f)
-                if (a <= 0.01f) {
+                if (!visible) {
                     layout(0, 0) {}
                 } else {
                     val placeable = measurable.measure(constraints)
@@ -2661,7 +2797,7 @@ internal fun SafariBottomProgressiveBlur(
                 effects = { blur(12.dp.toPx(), TileMode.Clamp) },
                 highlight = null,
                 shadow = null,
-                onDrawSurface = { drawRect(brush = tintBrush) },
+                onDrawSurface = { if (tintBackground) drawRect(brush = tintBrush) },
             ),
     )
 }
@@ -3904,8 +4040,8 @@ internal fun buildPageMenuItems(
             "zoom" -> list.add(
                 LiquidKitMenuItem(
                     key = "zoom",
-                    title = "页面缩放与外观",
-                    subtitle = "${tab.pageZoom}%",
+                    title = if (tab.isStartPage) "外观与设置" else "页面缩放",
+                    subtitle = if (tab.isStartPage) null else "${tab.pageZoom}%",
                     symbol = LiquidKitSymbol.SliderHorizontal,
                 ),
             )
@@ -4062,7 +4198,7 @@ internal fun handlePageMenuAction(
             }
         }
         key == "find" -> state.findInPageVisible = true
-        key == "zoom" -> state.showZoomSheet = true
+        key == "zoom" -> if (tab.isStartPage) state.showZoomSheet = true else state.pageZoomControlTabId = tab.id
         key == "open_settings" -> state.showSettingsSheet = true
         key == "blocker" -> {
             state.updateTab(tab.id) { it.copy(contentBlockerEnabled = !it.contentBlockerEnabled) }
@@ -4192,12 +4328,9 @@ internal fun handleAddressLongPressAction(
             }
         }
         key == "close_current" -> {
-            pool.evictTab(tab.id)
             state.closeTab(tab.id)
         }
         key == "close_all" -> {
-            val ids = state.tabsInGroup(state.activeGroup.id).map { it.id }
-            ids.forEach { pool.evictTab(it) }
             state.closeAllTabsInGroup(state.activeGroup.id)
         }
         key.startsWith("switch_grp:") -> state.selectGroup(key.removePrefix("switch_grp:"))

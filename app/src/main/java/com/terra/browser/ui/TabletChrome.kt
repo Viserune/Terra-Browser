@@ -36,6 +36,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -61,6 +62,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -96,12 +98,13 @@ import kotlin.math.roundToInt
 fun TabletTopChrome(
     state: TerraBrowserState,
     pool: TerraWebViewPool,
+    collapseState: State<Float>,
     backdrop: Backdrop,
     alphaFactorProvider: () -> Float,
     tabSwipeFractionProvider: () -> Float,
-    onBarDragStart: () -> Unit,
+    onBarDragStart: (Float) -> Unit,
     onBarDragDelta: (dx: Float, dy: Float) -> Unit,
-    onBarDragEnd: (velocityX: Float, velocityY: Float) -> Unit,
+    onBarDragEnd: (Velocity?) -> Unit,
     onOpenOverview: () -> Unit,
     onOpenNewTab: () -> Unit,
     modifier: Modifier = Modifier,
@@ -219,11 +222,13 @@ fun TabletTopChrome(
         }
     }
 
-    val newTabQuickMenuItems = remember {
-        listOf(
-            LiquidKitMenuItem("new_tab", "新建标签页", symbol = LiquidKitSymbol.Add),
-            LiquidKitMenuItem("new_private_tab", "新建无痕浏览标签页", symbol = LiquidKitSymbol.Filter),
-        )
+    val newTabQuickMenuItems by remember(state) {
+        derivedStateOf {
+            listOf(
+                LiquidKitMenuItem("new_tab", "新建标签页", symbol = LiquidKitSymbol.Add),
+                LiquidKitMenuItem("new_private_tab", "新建无痕浏览标签页", symbol = LiquidKitSymbol.Filter),
+            ) + recentlyClosedMenuItems(state, afterActions = true)
+        }
     }
     val newTabQuickMenuState = rememberLiquidKitMenuState { picked ->
         when (picked.key) {
@@ -233,6 +238,7 @@ fun TabletTopChrome(
                 state.selectGroup(privateId)
                 state.createTab(groupId = privateId, url = "", select = true)
             }
+            else -> if (picked.key.startsWith("reopen:")) state.reopenClosedTab(picked.key.removePrefix("reopen:"))
         }
     }
 
@@ -253,11 +259,9 @@ fun TabletTopChrome(
                 state.showBanner("已拷贝链接")
             }
             picked.key == "close_current" -> {
-                pool.evictTab(currentTab.id)
                 state.closeTab(currentTab.id)
             }
             picked.key == "close_all" -> {
-                state.tabsInGroup(state.activeGroup.id).forEach { pool.evictTab(it.id) }
                 state.closeAllTabsInGroup(state.activeGroup.id)
             }
             picked.key.startsWith("switch_grp:") -> state.selectGroup(picked.key.removePrefix("switch_grp:"))
@@ -269,11 +273,6 @@ fun TabletTopChrome(
         }
     }
 
-    val collapseState = animateFloatAsState(
-        targetValue = if (state.isToolbarMinimized) 1f else 0f,
-        animationSpec = LiquidKitSpring.swiftUI(0.32f, 0.86f).spec,
-        label = "TabletCollapse",
-    )
     val latestAlphaFactor by rememberUpdatedState(alphaFactorProvider)
     val latestSwipeFraction by rememberUpdatedState(tabSwipeFractionProvider)
     val showAdjacent by remember { derivedStateOf { abs(latestSwipeFraction()) > 0.004f } }
@@ -332,7 +331,7 @@ fun TabletTopChrome(
                 val rowMiniPx = with(density) { 40.dp.toPx() }
                 val pillFullPx = with(density) { 40.dp.toPx() }
                 val pillMiniPx = with(density) { 32.dp.toPx() }
-                val gap12Px = with(density) { 12.dp.toPx() }
+                val addressGapPx = with(density) { AddressSwipeGap.toPx() }
                 val tabletPillAnchor = rememberLiquidKitPopoverAnchorState()
 
                 BoxWithConstraints(
@@ -497,7 +496,7 @@ fun TabletTopChrome(
                                     .fillMaxSize()
                                     .clipToBounds(),
                             ) {
-                                val pillStepPx = with(density) { maxWidth.toPx() } + gap12Px
+                                val pillStepPx = with(density) { maxWidth.toPx() } + addressGapPx
                                 val swipeTxProvider: () -> Float = { latestSwipeFraction() * pillStepPx }
 
                                 AddressPillSurface(
@@ -511,7 +510,7 @@ fun TabletTopChrome(
                                     collapse = 0f,
                                     onBarDragStart = onBarDragStart,
                                     onBarDragDelta = { dx, _ -> onBarDragDelta(dx, 0f) },
-                                    onBarDragEnd = { vx, _ -> onBarDragEnd(vx, 0f) },
+                                    onBarDragEnd = onBarDragEnd,
                                     enableOverviewPullUpProvider = { false },
                                     ink = colors.ink,
                                     secondary = colors.secondary,
@@ -540,9 +539,8 @@ fun TabletTopChrome(
                                             secondary = colors.secondary,
                                             collapse = collapseState.value,
                                             collapseProvider = { collapseState.value },
-                                            modifier = Modifier
-                                                .fillMaxSize()
-                                                .graphicsLayer { translationX = swipeTxProvider() + delta * pillStepPx },
+                                            swipeOffsetPx = { swipeTxProvider() + delta * pillStepPx },
+                                            modifier = Modifier.fillMaxSize(),
                                         )
                                     }
                                 }
@@ -704,11 +702,9 @@ private fun TabletTabStrip(
             "pin_tab" -> state.togglePinTab(t.id)
             "duplicate_tab" -> state.createTab(groupId = t.groupId, url = t.url, select = true, insertAfterActive = true)
             "close_tab" -> {
-                pool.evictTab(t.id)
                 state.closeTab(t.id)
             }
             "close_others" -> {
-                state.tabsInGroup(t.groupId).filter { it.id != t.id }.forEach { pool.evictTab(it.id) }
                 state.closeOtherTabsInGroup(t.id)
             }
         }
@@ -821,7 +817,6 @@ private fun TabletTabStrip(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
                                 ) {
-                                    pool.evictTab(stripTab.id)
                                     state.closeTab(stripTab.id)
                                 },
                             contentAlignment = Alignment.Center,
