@@ -4,6 +4,10 @@ import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.lifecycle.ViewModelProvider
+import com.terra.browser.ui.LocalStartBackground
+import com.terra.browser.ui.StartBackgroundModel
 import androidx.activity.compose.setContent
 import com.kyant.backdrop.components.enableLiquidEdgeToEdge
 import com.terra.browser.state.TerraBrowserState
@@ -21,13 +25,13 @@ class MainActivity : ComponentActivity() {
         val prefs = getSharedPreferences("terra_browser_prefs", Context.MODE_PRIVATE)
         browserState = TerraBrowserState(prefs)
         webViewPool = TerraWebViewPool(applicationContext, browserState)
-        handleIncomingIntent(intent)
+        if (savedInstanceState == null) handleIncomingIntent(intent)
 
+        val startBackground = ViewModelProvider(this)[StartBackgroundModel::class.java]
         setContent {
-            TerraBrowserApp(
-                state = browserState,
-                pool = webViewPool,
-            )
+            CompositionLocalProvider(LocalStartBackground provides startBackground) {
+                TerraBrowserApp(state = browserState, pool = webViewPool)
+            }
         }
     }
 

@@ -6,10 +6,12 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationVector1D
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
@@ -23,7 +25,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.stopScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -43,7 +45,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
@@ -51,6 +52,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -59,50 +61,55 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.SnapshotStateMap
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.CompositingStrategy
-import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.RectangleShape
-import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -112,7 +119,6 @@ import androidx.compose.ui.zIndex
 import com.terra.browser.model.BrowserLayoutClassifier
 import com.terra.browser.model.BrowserLayoutProfile
 import com.terra.browser.model.BrowserSafeAreaCalculator
-import com.terra.browser.model.BrowserScrollCollapseTracker
 import com.terra.browser.model.BrowserTab
 import com.terra.browser.model.BrowserTopVeilCalculator
 import com.terra.browser.model.DarkModePreference
@@ -120,6 +126,7 @@ import com.terra.browser.model.LibraryTab
 import com.terra.browser.model.SiteDarkMode
 import com.terra.browser.model.TabBarMode
 import com.terra.browser.reader.SafariReaderOverlay
+import com.terra.browser.state.StartPagePosition
 import com.terra.browser.state.TerraBrowserState
 import com.terra.browser.webview.PixelCopyCaptureSpec
 import com.terra.browser.webview.TabSnapshotMeta
@@ -140,6 +147,7 @@ import io.liquidkit.liquidKitBackdrop
 import io.liquidkit.liquidKitColors
 import io.liquidkit.rememberLiquidKitBackdrop
 import io.liquidkit.rememberLiquidKitHaptics
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -157,6 +165,7 @@ import kotlin.math.sin
 private data class LiftCardGeometry(
     val rect: Rect,
     val cornerDp: Float,
+    val progress: Float = 0f,
 )
 
 private fun computeEffectiveLiftP(
@@ -183,8 +192,7 @@ private fun computeDragLiftGeometry(
     val excessUp = (-curY - adaptiveDeadzone).coerceAtLeast(0f)
     val swipeStep = (rootW + swipeGapPx).coerceAtLeast(1f)
     val horizP = (abs(curX) / swipeStep).coerceIn(0f, 1f)
-    val sep = sin(horizP * PI).toFloat().coerceIn(0f, 1f)
-    val horizCornerDp = lerp(0f, 36f, Math.pow(sep.toDouble(), 0.65).toFloat().coerceIn(0f, 1f))
+    val horizCornerDp = addressSwipeCornerDp(horizP)
 
     if (excessUp <= 0.5f) {
         return LiftCardGeometry(
@@ -219,24 +227,39 @@ private fun computeDragLiftGeometry(
             bottom = bottomY,
         ),
         cornerDp = cornerDp,
+        progress = clampedLift,
     )
-}
-
-private fun lerpHeroRect(full: Rect, target: Rect, p: Float): Rect {
-    val t = p.coerceIn(0f, 1f)
-    val hT = 1f - (1f - t) * (1f - t)
-    val left = lerp(full.left, target.left, t)
-    val right = lerp(full.right, target.right, t)
-    val top = lerp(full.top, target.top, t)
-    val w = (right - left).coerceAtLeast(1f)
-    val h = lerp(full.height, target.height, hT).coerceAtLeast(target.height)
-    return Rect(left, top, left + w, top + h)
 }
 
 private fun rubberBand(over: Float, limit: Float): Float {
     if (over == 0f || limit <= 0f) return 0f
     val a = abs(over)
     return (1f - 1f / (a * 0.55f / limit + 1f)) * limit * sign(over)
+}
+
+private fun addressSwipeCornerDp(fraction: Float): Float =
+    60f * (minOf(fraction, 1f - fraction) / 0.10f).coerceIn(0f, 1f)
+
+internal fun addressBarPageTravel(fingerTravel: Float, deadZone: Float, gain: Float): Float =
+    sign(fingerTravel) * (abs(fingerTravel) - deadZone).coerceAtLeast(0f) * gain
+
+internal fun addressBarTabDelta(
+    offsetPx: Float,
+    velocityPxPerSecond: Float,
+    pageStridePx: Float,
+    commitDistancePx: Float,
+): Int {
+    if (pageStridePx <= 0f) return 0
+    val position = offsetPx / pageStridePx
+    if (abs(position) < 0.085f) return 0
+    val velocity = (velocityPxPerSecond / pageStridePx).coerceIn(-4.5f, 4.5f)
+    val projected = position + velocity * 0.20f
+    val threshold = (commitDistancePx / pageStridePx).coerceAtMost(0.5f)
+    return when {
+        position < 0f && projected <= -threshold -> 1
+        position > 0f && projected >= threshold -> -1
+        else -> 0
+    }
 }
 
 @Composable
@@ -263,9 +286,19 @@ fun TerraBrowserApp(
         val density = LocalDensity.current
 
         val cardBoundsMap = remember { HashMap<String, Rect>() }
+        val viewport = remember(state) { OverviewGridViewport() }
+        LaunchedEffect(state.tabGroups.map { it.id }) { viewport.retainGroups(state.tabGroups.map { it.id }.toSet()) }
         val overviewProgress = remember { Animatable(if (state.isOverviewOpen) 1f else 0f, visibilityThreshold = 0.004f) }
+        var pinchPose by remember { mutableStateOf<OverviewPagePose?>(null) }
+        var pinchPageId by remember { mutableStateOf<String?>(null) }
+        var expandingTab by remember { mutableStateOf<ExpandingTab?>(null) }
+        var spreadReturn by remember { mutableStateOf<Job?>(null) }
         var liveDragX by remember { mutableFloatStateOf(0f) }
         var rawDragX by remember { mutableFloatStateOf(0f) }
+        var dragOriginX by remember { mutableFloatStateOf(0f) }
+        var horizontalDragGain by remember { mutableFloatStateOf(1f) }
+        var horizontalBarSwipe by remember { mutableStateOf(false) }
+        var barGestureTabId by remember { mutableStateOf<String?>(null) }
         var liveDragY by remember { mutableFloatStateOf(0f) }
         var isBarDragging by remember { mutableStateOf(false) }
         val settleDragX = remember { Animatable(0f) }
@@ -275,29 +308,29 @@ fun TerraBrowserApp(
         var releaseStartRect by remember { mutableStateOf<Rect?>(null) }
         var releaseStartCornerDp by remember { mutableFloatStateOf(24f) }
         var releaseStartP by remember { mutableFloatStateOf(0f) }
+        var releaseLiftFraction by remember { mutableFloatStateOf(0f) }
         var pendingReleaseVelocity by remember { mutableFloatStateOf(0f) }
         var morphTargetRectOverride by remember { mutableStateOf<Rect?>(null) }
         var closingOverrideRect by remember { mutableStateOf<Rect?>(null) }
         var closingOverrideCornerDp by remember { mutableFloatStateOf(18f) }
         var closingOverrideP by remember { mutableFloatStateOf(1f) }
-        var settledWebViewTabId by remember { mutableStateOf<String?>(null) }
         val addressEditProgress = remember { Animatable(if (state.isAddressEditing) 1f else 0f) }
-        val heroOpenSpring = remember { LiquidKitSpring.swiftUI(0.32f, 0.88f) }
-        val heroCloseSpring = remember { LiquidKitSpring.swiftUI(0.30f, 0.88f) }
+        val heroOpenSpring = remember { LiquidKitSpring.swiftUI(0.34f, 0.95f) }
+        val heroCloseSpring = remember { LiquidKitSpring.swiftUI(0.36f, 1.0f) }
         val editSpring = remember { LiquidKitSpring.swiftUI(0.32f, 0.86f) }
-        var lastRootWidthPx by remember { mutableFloatStateOf(1f) }
-        var lastRootHeightPx by remember { mutableFloatStateOf(1f) }
-        var lastStatusBarTopPx by remember { mutableFloatStateOf(0f) }
-        var lastCutoutStartPx by remember { mutableFloatStateOf(0f) }
-        var lastCutoutEndPx by remember { mutableFloatStateOf(0f) }
-        var lastLayoutProfile by remember { mutableStateOf(BrowserLayoutProfile.PHONE_PORTRAIT) }
+        var lastGridLayout by remember { mutableStateOf<OverviewGridLayout?>(null) }
+
+        LaunchedEffect(state.isOverviewOpen, state.activeGroupId) {
+            if (!state.isOverviewOpen || expandingTab?.tab?.groupId != state.activeGroupId) {
+                spreadReturn?.cancel()
+                expandingTab = null
+            }
+        }
 
         LaunchedEffect(state.isOverviewOpen) {
             if (state.isOverviewOpen) {
                 val curTab = state.activeTab
-                if (!curTab.isStartPage && releaseStartRect == null) {
-                    pool.ensureSnapshotForTransition(curTab.id)
-                }
+                if (viewport.landingFor(curTab.id) == null) lastGridLayout?.let { viewport.prepare(state, curTab.id, it) }
                 closingOverrideRect = null
                 val vel = if (releaseStartRect != null) {
                     pendingReleaseVelocity.also { pendingReleaseVelocity = 0f }
@@ -315,29 +348,24 @@ fun TerraBrowserApp(
                         if (coroutineContext.isActive) {
                             releaseStartRect = null
                             morphTargetRectOverride = null
+                            viewport.finish()
                         }
                     }
                 } else {
                     releaseStartRect = null
                     morphTargetRectOverride = null
+                    viewport.finish()
                 }
+                pinchPageId = null
             } else {
+                val activeId = state.activeTab.id
+                if (overviewProgress.value >= 0.96f && morphTargetRectOverride == null) {
+                    morphTargetRectOverride = cardBoundsMap[activeId]?.takeIf { viewport.isVisible(state.activeGroupId, activeId) }
+                    if (morphTargetRectOverride == null) lastGridLayout?.let { viewport.prepare(state, activeId, it) }
+                }
                 val curReleaseStart = releaseStartRect
                 if (curReleaseStart != null && overviewProgress.value < 0.99f) {
-                    val activeId = state.activeTab.id
-                    val targetRect = morphTargetRectOverride
-                        ?: cardBoundsMap[activeId]
-                        ?: computeExpectedOverviewCardRect(
-                            state = state,
-                            tabId = activeId,
-                            layoutProfile = lastLayoutProfile,
-                            rootWidthPx = lastRootWidthPx,
-                            rootHeightPx = lastRootHeightPx,
-                            statusBarTopPx = lastStatusBarTopPx,
-                            densityPx = density.density,
-                            cutoutStartPx = lastCutoutStartPx,
-                            cutoutEndPx = lastCutoutEndPx,
-                        )
+                    val targetRect = morphTargetRectOverride ?: viewport.landingFor(activeId) ?: cardBoundsMap[activeId] ?: curReleaseStart
                     val t = ((overviewProgress.value - releaseStartP) / (1f - releaseStartP).coerceAtLeast(0.01f)).coerceIn(0f, 1f)
                     closingOverrideRect = androidx.compose.ui.geometry.lerp(curReleaseStart, targetRect, t)
                     closingOverrideCornerDp = lerp(releaseStartCornerDp, 18f, t)
@@ -359,11 +387,13 @@ fun TerraBrowserApp(
                         if (coroutineContext.isActive) {
                             closingOverrideRect = null
                             morphTargetRectOverride = null
+                            viewport.finish()
                         }
                     }
                 } else {
                     closingOverrideRect = null
                     morphTargetRectOverride = null
+                    viewport.finish()
                 }
             }
         }
@@ -377,10 +407,24 @@ fun TerraBrowserApp(
 
         val triggerHaptic = rememberLiquidKitHaptics()
         val activeTab = state.activeTab
+        val startList = if (activeTab.isStartPage) key(activeTab.id) {
+            val position = remember { state.startPagePositions[activeTab.id] }
+            rememberLazyListState(position?.index ?: 0, position?.offset ?: 0)
+        } else null
+        val saveStartPosition = {
+            if (startList != null && state.tabs.any { it.id == activeTab.id }) {
+                state.startPagePositions[activeTab.id] = StartPagePosition(
+                    startList.firstVisibleItemIndex, startList.firstVisibleItemScrollOffset,
+                )
+            }
+        }
+        DisposableEffect(startList) { onDispose { saveStartPosition() } }
         val hostActivity = LocalContext.current as? android.app.Activity
         val hostView = LocalView.current
+        val photo = LocalStartBackground.current.artwork
         val statusBarDarkSurface = appDark ||
-            (state.activeGroup.isPrivate && (state.isOverviewOpen || activeTab.isStartPage))
+            (state.activeGroup.isPrivate && !state.isOverviewOpen && activeTab.isStartPage) ||
+            ((state.isOverviewOpen || activeTab.isStartPage) && photo?.wantsLightText(appDark) == true)
         SideEffect {
             val win = hostActivity?.window ?: return@SideEffect
             val controller = WindowCompat.getInsetsController(win, hostView)
@@ -399,6 +443,7 @@ fun TerraBrowserApp(
                 state.showManageGroupsSheet -> state.showManageGroupsSheet = false
                 state.showCustomizeMenuSheet -> state.showCustomizeMenuSheet = false
                 state.showZoomSheet -> state.showZoomSheet = false
+                state.pageZoomControlTabId != null -> state.pageZoomControlTabId = null
                 state.showPrivacyReportSheet -> state.showPrivacyReportSheet = false
                 state.showShareSheet -> state.showShareSheet = false
                 state.showLibrarySheet -> state.showLibrarySheet = false
@@ -476,7 +521,14 @@ fun TerraBrowserApp(
             var topInteractionJob by remember(activeTab.id) { mutableStateOf<Job?>(null) }
             var isTopDragging by remember(activeTab.id) { mutableStateOf(false) }
             var isPullRefreshing by remember(activeTab.id) { mutableStateOf(false) }
-            val scrollTracker = remember(activeTab.id) { BrowserScrollCollapseTracker() }
+            val toolbarMotion = remember(activeTab.id, density.density) {
+                ToolbarScrollMotion(tabMinimizedState[activeTab.id] == true && !activeTab.isStartPage, density.density, scope) { minimized ->
+                    if (state.activeTab.id == activeTab.id) state.isToolbarMinimized = minimized
+                }
+            }
+            DisposableEffect(toolbarMotion) { onDispose { toolbarMotion.dispose() } }
+            val currentToolbarMotion by rememberUpdatedState(toolbarMotion)
+            val collapseState = remember { derivedStateOf { currentToolbarMotion.value } }
 
             LaunchedEffect(activeTab.id) {
                 val restoredOffset = pool.currentTopSafeOffsetPx(activeTab.id, topSafeInsetPx)
@@ -492,14 +544,12 @@ fun TerraBrowserApp(
                     topSafeOffsetAnim.snapTo(topSafeInsetPx)
                 }
             }
-            LaunchedEffect(activeTab.id) {
+            LaunchedEffect(toolbarMotion) {
                 snapshotFlow { state.isToolbarMinimized to state.isOverviewOpen }.collect { (minimized, overviewOpen) ->
                     if (!overviewOpen && !activeTab.isStartPage) {
                         tabMinimizedState[activeTab.id] = minimized
                     }
-                    if (!minimized) {
-                        scrollTracker.reset()
-                    }
+                    toolbarMotion.sync(minimized)
                 }
             }
             LaunchedEffect(isPullRefreshing) {
@@ -548,17 +598,33 @@ fun TerraBrowserApp(
                     val cutoutPadding = WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal).asPaddingValues()
                     val cutoutStartPx = with(density) { cutoutPadding.calculateLeftPadding(LayoutDirection.Ltr).toPx() }
                     val cutoutEndPx = with(density) { cutoutPadding.calculateRightPadding(LayoutDirection.Ltr).toPx() }
-                    lastRootWidthPx = rootWidthPx
-                    lastRootHeightPx = rootHeightPx
-                    lastStatusBarTopPx = topSafePx
-                    lastCutoutStartPx = cutoutStartPx
-                    lastCutoutEndPx = cutoutEndPx
-                    lastLayoutProfile = layoutProfile
+            val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+            val gridLayout = remember(layoutProfile, rootWidthPx, rootHeightPx, density, topSafePx, navBarBottomDp, cutoutStartPx, cutoutEndPx, rtl) {
+                OverviewGridLayout(
+                    profile = layoutProfile, width = rootWidthPx, height = rootHeightPx, density = density.density,
+                    topInset = topSafePx, bottomInset = with(density) { navBarBottomDp.dp.toPx() },
+                    leftInset = cutoutStartPx, rightInset = cutoutEndPx, rtl = rtl,
+                    labelHeight = with(density) { maxOf(16.dp.toPx(), 12.sp.toPx() * 1.2f).roundToInt().toFloat() },
+                )
+            }
+            SideEffect { lastGridLayout = gridLayout }
 
-            val swipeGapPx = with(density) { 24.dp.toPx() }
+            val swipeGapPx = with(density) { AddressSwipeGap.toPx() }
             val liftDeadzonePx = with(density) { 20.dp.toPx() }
             val swipeStepPx = rootWidthPx + swipeGapPx
             val activeGesture by remember { derivedStateOf { isBarDragging || isSettlingBarDrag } }
+            val horizontalPaging by remember { derivedStateOf { activeGesture && horizontalBarSwipe } }
+            LaunchedEffect(activeTab.id) {
+                if (barGestureTabId != null && barGestureTabId != activeTab.id) {
+                    barGestureJob?.cancel()
+                    isBarDragging = false
+                    isSettlingBarDrag = false
+                    horizontalBarSwipe = false
+                    barGestureTabId = null
+                    settleDragX.snapTo(0f)
+                    settleDragY.snapTo(0f)
+                }
+            }
             val canSwipeToNewTab = state.peekAdjacentTab(+1) == null && !activeTab.isStartPage
             val overviewCardAspectRatio = overviewCardAspectRatio(layoutProfile, maxWidth.value, maxHeight.value)
             var overviewWarmed by remember { mutableStateOf(false) }
@@ -575,33 +641,62 @@ fun TerraBrowserApp(
                     0f
                 }
                 val dragPreview = if (liftP > 0.03f) ((liftP - 0.03f) / 0.62f).coerceIn(0f, 0.82f) else 0f
-                maxOf(overviewProgress.value.coerceIn(0f, 1f), dragPreview)
+                expandingTab?.pose?.progress ?: maxOf(overviewProgress.value.coerceIn(0f, 1f), dragPreview, pinchPose?.progress ?: 0f)
             }
             val showOverviewLayer by remember(rootHeightPx) {
                 derivedStateOf {
                     effectiveOverviewPProvider() > 0.002f
                 }
             }
-            val isHeroMorphActive by remember {
+            val foreground by remember {
                 derivedStateOf {
-                    val p = overviewProgress.value
-                    isBarDragging ||
-                        isSettlingBarDrag ||
-                        closingOverrideRect != null ||
-                        (p > 0.003f && p < 0.994f) ||
-                        (state.isOverviewOpen && p < 0.994f) ||
-                        (!state.isOverviewOpen && p > 0.003f)
+                    overviewForeground(state.isOverviewOpen, overviewProgress.value,
+                        isBarDragging || isSettlingBarDrag || pinchPose != null || expandingTab != null || closingOverrideRect != null)
+                }
+            }
+            val isHeroMorphActive by remember { derivedStateOf { foreground == OverviewForeground.MovingCard } }
+            LaunchedEffect(startList, isHeroMorphActive) {
+                if (isHeroMorphActive && startList?.isScrollInProgress == true) {
+                    startList.stopScroll()
+                    saveStartPosition()
                 }
             }
             val isLivePageLayerVisible by remember {
+                derivedStateOf { foreground == OverviewForeground.Page }
+            }
+            val drawPageUnderHero by remember {
                 derivedStateOf {
-                    !isHeroMorphActive && overviewProgress.value <= 0.002f && !state.isOverviewOpen
+                    !state.isOverviewOpen && !isBarDragging && !isSettlingBarDrag && pinchPose == null && overviewProgress.value <= 0.012f
                 }
             }
             val isWebContentVisible by remember {
                 derivedStateOf {
-                    overviewProgress.value < 0.99f || !state.isOverviewOpen
+                    overviewProgress.value < 0.99f || !state.isOverviewOpen ||
+                        (pinchPageId != null && foreground == OverviewForeground.MovingCard)
                 }
+            }
+            val livePinchPage by remember(activeTab.id) {
+                derivedStateOf { pinchPageId == activeTab.id && foreground == OverviewForeground.MovingCard }
+            }
+            var webFrameReady by remember(activeTab.id, isWebContentVisible) { mutableStateOf(false) }
+            var returnPreview by remember(activeTab.id, state.isOverviewOpen) {
+                mutableStateOf(
+                    if (!state.isOverviewOpen && !activeTab.isStartPage && overviewProgress.value > 0f) {
+                        OverviewReturnPreview(state.thumbnails[activeTab.id], pool.snapshotMeta(activeTab.id))
+                    } else null,
+                )
+            }
+            val coverWanted = !activeTab.isStartPage && isWebContentVisible && !webFrameReady &&
+                (returnPreview != null || state.thumbnails[activeTab.id] != null)
+            val coverAlpha = key(activeTab.id, isWebContentVisible) {
+                animateFloatAsState(if (coverWanted) 1f else 0f,
+                    animationSpec = if (coverWanted) snap() else tween(80), label = "WebPreviewHandoff")
+            }
+            val coverVisible by remember(coverWanted, coverAlpha) {
+                derivedStateOf { coverWanted || coverAlpha.value > 0f }
+            }
+            LaunchedEffect(isLivePageLayerVisible, webFrameReady, coverVisible) {
+                if (isLivePageLayerVisible && webFrameReady && !coverVisible) returnPreview = null
             }
             val isTransitionInFlight by remember {
                 derivedStateOf {
@@ -621,18 +716,22 @@ fun TerraBrowserApp(
                         state.showManageGroupsSheet ||
                         state.showCustomizeMenuSheet ||
                         state.showZoomSheet ||
+                        state.pageZoomControlTabId != null ||
                         state.isAddressEditing
+                }
+            }
+            val pageBackdropActive by remember {
+                derivedStateOf {
+                    !hasBlockingModal && !(state.isOverviewOpen && overviewProgress.value >= 0.994f && !isHeroMorphActive)
                 }
             }
             val pageBackdropEnabled by remember {
                 derivedStateOf {
-                    !state.isOverviewOpen &&
-                        overviewProgress.value < 0.02f &&
-                        !isBarDragging &&
-                        !isSettlingBarDrag &&
-                        !hasBlockingModal
+                    !hasBlockingModal && (!isTransitionInFlight || horizontalPaging)
                 }
             }
+            var bottomControls by remember(layoutProfile) { mutableStateOf<LayoutCoordinates?>(null) }
+            val cropMarginPx = with(density) { 3.dp.roundToPx() }
             val pixelCopyCropTopPx = if (layoutProfile == BrowserLayoutProfile.TABLET_LANDSCAPE ||
                 (layoutProfile != BrowserLayoutProfile.PHONE_LANDSCAPE && state.tabBarMode == TabBarMode.TOP && !state.isToolbarHidden)
             ) {
@@ -658,12 +757,16 @@ fun TerraBrowserApp(
                 val win = hostActivity?.window
                 pool.pixelCopySpecProvider = if (win != null) {
                     {
+                        val controlsTop = bottomControls?.takeIf { it.isAttached && it.size.height > 0 }
+                            ?.positionInWindow()?.y?.roundToInt()?.minus(cropMarginPx)
+                        val cropBottom = controlsTop?.takeIf { it >= pixelCopyCropTopPx + 64 }
+                            ?.coerceAtMost(pixelCopyCropBottomPx) ?: pixelCopyCropBottomPx
                         PixelCopyCaptureSpec(
                             window = win,
                             activeTabId = activeTab.id,
                             cropTopPx = pixelCopyCropTopPx,
-                            cropBottomPx = pixelCopyCropBottomPx,
-                            canPixelCopy = isLivePageLayerVisible &&
+                            cropBottomPx = cropBottom,
+                            canPixelCopy = isLivePageLayerVisible && webFrameReady && !coverVisible &&
                                 !activeTab.isStartPage &&
                                 !hasBlockingModal &&
                                 state.activeReaderArticle == null &&
@@ -683,85 +786,216 @@ fun TerraBrowserApp(
                 }
             }
 
-            // 1. Tab Overview Layer (kept warm after startup; collapses to 0x0 when hidden)
-            if (overviewWarmed || showOverviewLayer) {
-                OverviewLayerHost(
-                    state = state,
-                    pool = pool,
-                    backdrop = pageBackdrop,
-                    effectiveOverviewPProvider = effectiveOverviewPProvider,
-                    isHeroMorphActive = { isHeroMorphActive },
-                    cardBoundsMap = cardBoundsMap,
-                    layoutProfile = layoutProfile,
-                    onCardPicked = { pickedId, bounds ->
-                        val resolvedBounds = bounds ?: computeExpectedOverviewCardRect(
-                            state = state,
-                            tabId = pickedId,
-                            layoutProfile = layoutProfile,
-                            rootWidthPx = rootWidthPx,
-                            rootHeightPx = rootHeightPx,
-                            statusBarTopPx = topSafePx,
-                            densityPx = density.density,
-                            cutoutStartPx = cutoutStartPx,
-                            cutoutEndPx = cutoutEndPx,
-                        )
-                        releaseStartRect = null
-                        morphTargetRectOverride = resolvedBounds
-                        if (pickedId != activeTab.id && overviewProgress.value < 0.96f) {
-                            closingOverrideRect = resolvedBounds
-                            closingOverrideCornerDp = 18f
-                            closingOverrideP = overviewProgress.value.coerceAtLeast(0.15f)
-                        } else {
-                            closingOverrideRect = null
-                        }
-                    },
-                )
+            var startPageScrollFraction by remember(activeTab.id) { mutableFloatStateOf(0f) }
+
+            val full = Rect(0f, 0f, rootWidthPx, rootHeightPx)
+            val dragGeometry by remember(rootWidthPx, rootHeightPx, swipeGapPx, liftDeadzonePx, overviewCardAspectRatio) {
+                derivedStateOf {
+                    if (activeGesture) computeDragLiftGeometry(
+                        if (isBarDragging) liveDragX else settleDragX.value,
+                        if (isBarDragging) liveDragY else settleDragY.value,
+                        rootWidthPx, rootHeightPx, swipeGapPx, liftDeadzonePx, overviewCardAspectRatio,
+                    ) else null
+                }
             }
 
-            // 2. Active Browser Page Layer + Pure-GPU Zero-Hitch Hero Transition Overlay
-            run {
-                val wantDarkWebCss = when (activeTab.adaptiveDarkMode) {
-                    SiteDarkMode.ON -> true
-                    SiteDarkMode.OFF -> false
-                    SiteDarkMode.AUTO -> appDark
-                }
-                val targetWebBg = when {
-                    state.extendWebsiteTint && activeTab.themeColorArgb != null -> Color(activeTab.themeColorArgb)
-                    wantDarkWebCss -> Color(0xFF141519)
-                    else -> Color.White
-                }
-                val webBgColor by animateColorAsState(
-                    targetValue = targetWebBg,
-                    animationSpec = spring(dampingRatio = 0.90f, stiffness = 420f),
-                    label = "WebThemeBg",
-                )
-
-                var edgeBackDragPx by remember { mutableFloatStateOf(0f) }
-                var edgeForwardDragPx by remember { mutableFloatStateOf(0f) }
-                var startPageScrollFraction by remember(activeTab.id) { mutableFloatStateOf(0f) }
-
-                // Live Page Host: NEVER scaled or shape-clipped, keeping Chromium HW layers 100% glitch-free.
-                val pageModifier = Modifier
-                    .fillMaxSize()
-                    .zIndex(if (isLivePageLayerVisible) 0f else -2f)
-                    .graphicsLayer {
-                        val editP = addressEditProgress.value.coerceIn(0f, 1f)
-                        alpha = if (isLivePageLayerVisible) 1f else 0f
-                        val s = lerp(1f, 0.965f, editP)
-                        scaleX = s
-                        scaleY = s
+            val target = {
+                morphTargetRectOverride ?: viewport.landingFor(activeTab.id) ?: cardBoundsMap[activeTab.id]
+                    ?: gridLayout.positionFor(state, activeTab.id)?.bounds ?: full
+            }
+            val pose by remember(activeTab.id, gridLayout) {
+                derivedStateOf {
+                    val p = overviewProgress.value.coerceIn(0f, 1f)
+                    val drag = dragGeometry
+                    val release = releaseStartRect
+                    val closing = closingOverrideRect
+                    val pinch = expandingTab?.pose ?: pinchPose
+                    when {
+                        pinch != null -> pinch
+                        drag != null -> OverviewPagePose(drag.rect, drag.cornerDp, drag.progress)
+                        release != null -> {
+                            val t = ((p - releaseStartP) / (1f - releaseStartP).coerceAtLeast(0.01f)).coerceIn(0f, 1f)
+                            OverviewPagePose(
+                                bounds = androidx.compose.ui.geometry.lerp(release, target(), t),
+                                cornerDp = lerp(releaseStartCornerDp, 18f, t),
+                                progress = lerp(releaseLiftFraction, 1f, t),
+                            )
+                        }
+                        closing != null -> {
+                            val t = (p / closingOverrideP.coerceAtLeast(0.01f)).coerceIn(0f, 1f)
+                            OverviewPagePose(
+                                bounds = overviewPageBounds(full, closing, t),
+                                cornerDp = overviewPageCorner(t, closingOverrideCornerDp),
+                                progress = p,
+                            )
+                        }
+                        else -> OverviewPagePose(overviewPageBounds(full, target(), p), overviewPageCorner(p, 18f), p)
                     }
+                }
+            }
 
-                Box(
-                    modifier = pageModifier
-                        .liquidKitBackdrop(
-                            backdrop = pageBackdrop,
-                            enabled = isLivePageLayerVisible,
-                            scale = 0.5f,
-                            frozen = !pageBackdropEnabled,
-                            minRefreshIntervalMillis = 32L,
-                        ),
-                ) {
+            // Unified Scene Host for Overview + Live Page + Hero Transition Overlay:
+            // Keeping pageBackdrop at the outer scene level lets SafariBottomDock blur live expanding/collapsing content seamlessly.
+            BrowserScene(pageBackdrop, pageBackdropActive, pageBackdropEnabled) {
+                // 1. Tab Overview Layer (kept warm after startup; collapses to 0x0 when hidden)
+                if (overviewWarmed || showOverviewLayer) {
+                    OverviewLayerHost(
+                        state = state,
+                        pool = pool,
+                        backdrop = pageBackdrop,
+                        effectiveOverviewPProvider = effectiveOverviewPProvider,
+                        hiddenCard = { if (isHeroMorphActive) expandingTab?.tab?.id ?: activeTab.id else null },
+                        cardBoundsMap = cardBoundsMap,
+                        gridLayout = gridLayout,
+                        viewport = viewport,
+                        layoutProfile = layoutProfile,
+                        startPageTopPadding = topBarExtra,
+                        onCardSpread = { frame ->
+                            if (state.isOverviewOpen && frame.tab.groupId == state.activeGroupId) {
+                                spreadReturn?.cancel()
+                                expandingTab = frame
+                            }
+                        },
+                        onCardSpreadEnd = { open ->
+                            val card = expandingTab
+                            if (card != null) {
+                                spreadReturn = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                    if (open && state.isOverviewOpen && state.tabs.any { it.id == card.tab.id && it.groupId == state.activeGroupId }) {
+                                        releaseStartRect = null
+                                        morphTargetRectOverride = card.slot
+                                        closingOverrideRect = card.pose.bounds
+                                        closingOverrideCornerDp = card.pose.cornerDp
+                                        closingOverrideP = card.pose.progress
+                                        overviewProgress.snapTo(card.pose.progress)
+                                        state.selectTab(card.tab.id)
+                                        state.isOverviewOpen = false
+                                    } else {
+                                        animate(0f, 1f, animationSpec = heroOpenSpring.spec) { fraction, _ ->
+                                            val t = fraction.coerceIn(0f, 1f)
+                                            expandingTab = card.copy(pose = OverviewPagePose(
+                                                androidx.compose.ui.geometry.lerp(card.pose.bounds, card.slot, t),
+                                                lerp(card.pose.cornerDp, 18f, t), lerp(card.pose.progress, 1f, t),
+                                            ))
+                                        }
+                                    }
+                                    expandingTab = null
+                                }
+                            }
+                        },
+                        onCardPicked = { pickedId, bounds ->
+                            spreadReturn?.cancel()
+                            expandingTab = null
+                            val resolvedBounds = bounds ?: gridLayout.positionFor(state, pickedId)?.bounds
+                            releaseStartRect = null
+                            morphTargetRectOverride = resolvedBounds
+                            if (pickedId != activeTab.id && overviewProgress.value < 0.96f) {
+                                closingOverrideRect = resolvedBounds
+                                closingOverrideCornerDp = 18f
+                                closingOverrideP = overviewProgress.value.coerceAtLeast(0.15f)
+                            } else {
+                                closingOverrideRect = null
+                            }
+                        },
+                    )
+                }
+
+                // 2. Active Browser Page Layer + Pure-GPU Zero-Hitch Hero Transition Overlay
+                run {
+                    val wantDarkWebCss = when (activeTab.adaptiveDarkMode) {
+                        SiteDarkMode.ON -> true
+                        SiteDarkMode.OFF -> false
+                        SiteDarkMode.AUTO -> appDark
+                    }
+                    val previewEdge = if (coverVisible) (returnPreview?.meta ?: pool.snapshotMeta(activeTab.id))?.topEdgeColorArgb else null
+                    val targetWebBg = when {
+                        state.extendWebsiteTint && activeTab.themeColorArgb != null -> Color(activeTab.themeColorArgb)
+                        state.extendWebsiteTint && previewEdge != null -> Color(previewEdge)
+                        wantDarkWebCss -> Color(0xFF141519)
+                        else -> Color.White
+                    }
+                    val webBgColor by key(activeTab.id) {
+                        animateColorAsState(targetWebBg, spring(dampingRatio = 0.90f, stiffness = 420f), label = "WebThemeBg")
+                    }
+                    val pageModifier = Modifier
+                        .fillMaxSize()
+                        .pinchToOverview(
+                            tabId = activeTab.id,
+                            url = activeTab.url,
+                            canStart = {
+                                isLivePageLayerVisible && !state.isOverviewOpen && !hasBlockingModal &&
+                                    !state.showNewGroupAlert && !state.isTabletSidebarOpen && !state.findInPageVisible &&
+                                    state.activeContextHit == null && state.activeReaderArticle == null &&
+                                    !isPullRefreshing && (activeTab.isStartPage || (webFrameReady && pool.atMinimumZoom(activeTab.id)))
+                            },
+                            checkPage = { reply ->
+                                if (activeTab.isStartPage) reply(true) else pool.checkOverviewPinch(activeTab.id) { allowed ->
+                                    if (allowed == true) pool.ensureSnapshotForTransition(activeTab.id) { reply(true) }
+                                    else reply(allowed)
+                                }
+                            },
+                            cardWidth = { gridLayout.positionFor(state, activeTab.id)?.bounds?.width ?: gridLayout.cardWidth(0, false) },
+                            onMove = { pose ->
+                                if (pinchPose == null) {
+                                    saveStartPosition()
+                                    morphTargetRectOverride = null
+                                    viewport.prepare(state, activeTab.id, gridLayout)
+                                    pinchPageId = activeTab.id
+                                }
+                                pinchPose = pose
+                            },
+                            onEnd = { commit ->
+                                val frame = pinchPose
+                                if (frame != null) scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                    if (state.activeTab.id == pinchPageId && !state.isOverviewOpen) {
+                                        overviewProgress.snapTo(frame.progress)
+                                        if (commit) {
+                                            releaseStartRect = frame.bounds
+                                            releaseStartCornerDp = frame.cornerDp
+                                            releaseStartP = frame.progress
+                                            releaseLiftFraction = frame.progress
+                                            state.isOverviewOpen = true
+                                        } else if (frame.progress > 0f) {
+                                            closingOverrideRect = frame.bounds
+                                            closingOverrideCornerDp = frame.cornerDp
+                                            closingOverrideP = frame.progress
+                                        }
+                                    }
+                                    pinchPose = null
+                                    if (!state.isOverviewOpen) {
+                                        try {
+                                            overviewProgress.animateTo(0f, heroCloseSpring.spec)
+                                        } finally {
+                                            if (isActive) {
+                                                closingOverrideRect = null
+                                                pinchPageId = null
+                                                viewport.finish()
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                        .zIndex(if (horizontalPaging || livePinchPage) 2f else if (isLivePageLayerVisible || drawPageUnderHero) 0f else -2f)
+                        .graphicsLayer {
+                            if (livePinchPage) {
+                                applyOverviewPose(pose)
+                                return@graphicsLayer
+                            }
+                            val editP = addressEditProgress.value.coerceIn(0f, 1f)
+                            alpha = if (horizontalPaging || isLivePageLayerVisible || drawPageUnderHero) 1f else 0f
+                            val s = lerp(1f, 0.965f, editP)
+                            scaleX = s
+                            scaleY = s
+                            if (horizontalPaging) {
+                                translationX = if (isBarDragging) liveDragX else settleDragX.value
+                                val corner = addressSwipeCornerDp(abs(translationX) / swipeStepPx)
+                                shape = RoundedCornerShape(corner.dp)
+                                clip = true
+                                shadowElevation = minOf(8f, corner).dp.toPx()
+                            }
+                        }
+
+                    Box(modifier = pageModifier) {
                     if (activeTab.isStartPage) {
                         StartPage(
                             state = state,
@@ -782,6 +1016,7 @@ fun TerraBrowserApp(
                             topExtraPadding = topBarExtra,
                             layoutProfile = layoutProfile,
                             onScrollFractionChange = { startPageScrollFraction = it },
+                            listState = requireNotNull(startList),
                         )
                     } else {
                         val pullThresholdPx = with(density) { 72.dp.toPx() }
@@ -791,41 +1026,6 @@ fun TerraBrowserApp(
                                 isPullRefreshing || (if (isTopDragging) dragPullRefreshPx else pullRefreshAnim.value) > 4f
                             }
                         }
-                        val cachedWarm = remember(activeTab.id) { pool.isTabLoadedAndAttached(activeTab.id) }
-                        if (cachedWarm && isLivePageLayerVisible && settledWebViewTabId != activeTab.id) {
-                            settledWebViewTabId = activeTab.id
-                        }
-                        val veilAnim = remember(activeTab.id) {
-                            Animatable(if (settledWebViewTabId == activeTab.id || cachedWarm) 0f else 1f)
-                        }
-                        val keepTransitionVeil by remember(activeTab.id) {
-                            derivedStateOf {
-                                val hasThumb = state.thumbnails[activeTab.id] != null
-                                settledWebViewTabId != activeTab.id &&
-                                    (!pool.isTabLoadedAndAttached(activeTab.id) || hasThumb)
-                            }
-                        }
-                        LaunchedEffect(activeTab.id, isWebContentVisible) {
-                            if (!isWebContentVisible) {
-                                settledWebViewTabId = null
-                            } else if (settledWebViewTabId != activeTab.id) {
-                                delay(if (pool.isTabLoadedAndAttached(activeTab.id)) 48L else 380L)
-                                if (settledWebViewTabId != activeTab.id) {
-                                    settledWebViewTabId = activeTab.id
-                                }
-                            }
-                        }
-                        LaunchedEffect(keepTransitionVeil, activeTab.id) {
-                            if (keepTransitionVeil) {
-                                veilAnim.snapTo(1f)
-                            } else {
-                                veilAnim.animateTo(0f, tween(90, easing = FastOutSlowInEasing))
-                            }
-                        }
-                        val showVeil by remember(activeTab.id) {
-                            derivedStateOf { keepTransitionVeil || veilAnim.value > 0.01f }
-                        }
-
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -838,18 +1038,18 @@ fun TerraBrowserApp(
                                 topSafeInsetPx = topSafeInsetPx,
                                 bottomSafeInsetDp = webBottomSafeDp,
                                 isVisible = isWebContentVisible,
-                                onScrollDelta = { dy, scrollY ->
-                                    if (!state.isOverviewOpen && !state.isAddressEditing && !state.isToolbarHidden) {
-                                        val nextMinimized = scrollTracker.onScroll(
-                                            dyPx = dy,
-                                            scrollYPx = scrollY,
-                                            density = density.density,
-                                            currentlyMinimized = state.isToolbarMinimized,
-                                        )
-                                        if (nextMinimized != state.isToolbarMinimized) {
-                                            state.isToolbarMinimized = nextMinimized
-                                        }
-                                    }
+                                historyGesturesEnabled = isLivePageLayerVisible && !hasBlockingModal &&
+                                    !state.showNewGroupAlert && !state.isTabletSidebarOpen && !state.findInPageVisible &&
+                                    state.activeContextHit == null && state.activeReaderArticle == null,
+                                pageBackground = webBgColor.toArgb(),
+                                onBackWithoutHistory = { state.navigateToStartPage() },
+                                contentOffsetPx = {
+                                    val safeY = if (isTopDragging) dragTopSafeOffsetPx else topSafeOffsetAnim.value
+                                    val pullY = if (isTopDragging) dragPullRefreshPx else pullRefreshAnim.value
+                                    safeY + pullY + refreshHoldAnim.value
+                                },
+                                pageScrollObserver = toolbarMotion.takeIf {
+                                    !state.isOverviewOpen && !state.isAddressEditing && !state.isToolbarHidden && !hasBlockingModal
                                 },
                                 onTopInteraction = { safePx, pullPx, dragging ->
                                     if (dragging) {
@@ -903,28 +1103,21 @@ fun TerraBrowserApp(
                                 visualPullPxProvider = {
                                     if (isTopDragging) dragPullRefreshPx else pullRefreshAnim.value
                                 },
-                                onVisualFrameReady = { readyId ->
-                                    if (readyId == activeTab.id) {
-                                        settledWebViewTabId = readyId
-                                    }
+                                onVisualFrameReady = if (webFrameReady) null else { readyId ->
+                                    if (readyId == state.activeTab.id) webFrameReady = true
                                 },
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .graphicsLayer {
-                                        val safeY = if (isTopDragging) dragTopSafeOffsetPx else topSafeOffsetAnim.value
-                                        val pullY = if (isTopDragging) dragPullRefreshPx else pullRefreshAnim.value
-                                        translationY = safeY + pullY + refreshHoldAnim.value
-                                    },
+                                modifier = Modifier.fillMaxSize(),
                             )
 
-                            if (showVeil) {
-                                val veilMeta = pool.snapshotMeta(activeTab.id)
-                                val veilTopOffset = veilMeta?.takeIf { it.fromPixelCopy }?.capturedTopInsetPx
+                            if (coverVisible) {
+                                val frame = returnPreview
+                                val veilMeta = if (frame != null) frame.meta else pool.snapshotMeta(activeTab.id)
+                                val veilTopOffset = veilMeta?.capturedTopInsetPx
                                     ?: if (isTopDragging) dragTopSafeOffsetPx else topSafeOffsetAnim.value
                                 Box(
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .graphicsLayer { alpha = if (keepTransitionVeil) 1f else veilAnim.value.coerceIn(0f, 1f) },
+                                        .graphicsLayer { alpha = if (coverWanted) 1f else coverAlpha.value },
                                 ) {
                                     AdjacentTabCardPreview(
                                         state = state,
@@ -935,6 +1128,7 @@ fun TerraBrowserApp(
                                         layoutProfile = layoutProfile,
                                         topSafeOffsetPx = veilTopOffset,
                                         snapMeta = veilMeta,
+                                        thumbnail = if (frame != null) frame.bitmap else state.thumbnails[activeTab.id],
                                     )
                                 }
                             }
@@ -965,412 +1159,118 @@ fun TerraBrowserApp(
                             }
                         }
 
-                        // Left Edge Swipe Back Zone
-                        if (!state.isOverviewOpen && !state.isAddressEditing && activeTab.canGoBack) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.CenterStart)
-                                    .size(width = 22.dp, height = 380.dp)
-                                    .pointerInput(activeTab.id) {
-                                        detectHorizontalDragGestures(
-                                            onDragStart = { edgeBackDragPx = 0f },
-                                            onHorizontalDrag = { change, amount ->
-                                                change.consume()
-                                                edgeBackDragPx = (edgeBackDragPx + amount).coerceIn(0f, 180f)
-                                            },
-                                            onDragEnd = {
-                                                if (edgeBackDragPx > 85f) pool.goBack(activeTab.id)
-                                                edgeBackDragPx = 0f
-                                            },
-                                            onDragCancel = { edgeBackDragPx = 0f },
-                                        )
-                                    },
-                            )
-                        }
-
-                        // Right Edge Swipe Forward Zone
-                        if (!state.isOverviewOpen && !state.isAddressEditing && activeTab.canGoForward) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.CenterEnd)
-                                    .size(width = 22.dp, height = 380.dp)
-                                    .pointerInput(activeTab.id) {
-                                        detectHorizontalDragGestures(
-                                            onDragStart = { edgeForwardDragPx = 0f },
-                                            onHorizontalDrag = { change, amount ->
-                                                change.consume()
-                                                edgeForwardDragPx = (edgeForwardDragPx - amount).coerceIn(0f, 180f)
-                                            },
-                                            onDragEnd = {
-                                                if (edgeForwardDragPx > 85f) pool.goForward(activeTab.id)
-                                                edgeForwardDragPx = 0f
-                                            },
-                                            onDragCancel = { edgeForwardDragPx = 0f },
-                                        )
-                                    },
-                            )
-                        }
-
-                        // Elastic Liquid Glass edge chevron indicators
-                        if (edgeBackDragPx > 6f) {
-                            val p = (edgeBackDragPx / 100f).coerceIn(0f, 1f)
-                            LiquidKitGlassSurface(
-                                backdrop = pageBackdrop,
-                                shape = CircleShape,
-                                modifier = Modifier
-                                    .align(Alignment.CenterStart)
-                                    .offset(x = lerp(-24f, 16f, p).dp)
-                                    .size(44.dp)
-                                    .graphicsLayer { alpha = p; scaleX = 0.7f + 0.3f * p; scaleY = scaleX },
-                            ) {
-                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                    TerraSymbolIcon(symbol = LiquidKitSymbol.Back, tint = colors.ink, modifier = Modifier.size(20.dp))
-                                }
-                            }
-                        }
-
-                        if (edgeForwardDragPx > 6f) {
-                            val p = (edgeForwardDragPx / 100f).coerceIn(0f, 1f)
-                            LiquidKitGlassSurface(
-                                backdrop = pageBackdrop,
-                                shape = CircleShape,
-                                modifier = Modifier
-                                    .align(Alignment.CenterEnd)
-                                    .offset(x = lerp(24f, -16f, p).dp)
-                                    .size(44.dp)
-                                    .graphicsLayer { alpha = p; scaleX = 0.7f + 0.3f * p; scaleY = scaleX },
-                            ) {
-                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                    TerraSymbolIcon(symbol = LiquidKitSymbol.Forward, tint = colors.ink, modifier = Modifier.size(20.dp))
-                                }
-                            }
-                        }
                     }
                 }
 
-                // Top progressive blur veil: 0 alpha when empty safe area is at rest, feathered seamlessly on scroll
-                TopProgressiveVeilHost(
-                    activeTabIsStartPage = activeTab.isStartPage,
-                    startPageScrollFraction = { startPageScrollFraction },
-                    topSafeInsetPx = topSafeInsetPx,
-                    effectiveTopSafeOffsetPx = { if (isTopDragging) dragTopSafeOffsetPx else topSafeOffsetAnim.value },
-                    overviewProgress = overviewProgress,
-                    curDragX = { if (isBarDragging) liveDragX else settleDragX.value },
-                    addressEditProgress = addressEditProgress,
-                    layoutProfile = layoutProfile,
-                    statusBarTopDp = statusBarTopDp,
-                    topBarExtra = topBarExtra,
-                    tabBarMode = state.tabBarMode,
-                    isToolbarHidden = state.isToolbarHidden,
-                    isDark = appDark || (state.activeGroup.isPrivate && activeTab.isStartPage),
-                    pageBackdrop = pageBackdrop,
-                    modifier = Modifier.align(Alignment.TopCenter).zIndex(1f),
-                )
-
-                // Pure-GPU Hero Transition Overlay (100% decouples animated zoom/clip/corner from Chromium Surface)
                 if (isHeroMorphActive) {
-                    val shapeCache = remember { HashMap<Int, RoundedCornerShape>() }
-                    fun cachedShape(dpInt: Int): RoundedCornerShape =
-                        shapeCache.getOrPut(dpInt) { RoundedCornerShape(dpInt.dp) }
-
-                    val fullRect = Rect(0f, 0f, rootWidthPx, rootHeightPx)
-                    val curX = if (isBarDragging) liveDragX else settleDragX.value
-                    val curY = if (isBarDragging) liveDragY else settleDragY.value
-                    val pOverview = overviewProgress.value.coerceIn(0f, 1f)
-                    val dragGeo = if (activeGesture) {
-                        computeDragLiftGeometry(curX, curY, rootWidthPx, rootHeightPx, swipeGapPx, liftDeadzonePx, overviewCardAspectRatio)
-                    } else {
-                        null
-                    }
-
-                    if (activeGesture && dragGeo != null) {
-                        val liftP = computeEffectiveLiftP(curX, curY, rootHeightPx, liftDeadzonePx)
-                        val dragPreview = if (liftP > 0.03f) ((liftP - 0.03f) / 0.62f).coerceIn(0f, 0.82f) else 0f
-                        val ambientAlpha = (1f - dragPreview).coerceIn(0f, 1f)
-                        if (ambientAlpha > 0.01f) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .zIndex(1.4f)
-                                    .graphicsLayer { alpha = ambientAlpha }
-                                    .background(if (appDark) Color(0xFF101218) else Color(0xFFDCE3F0)),
-                            ) {
-                                val ambientThumb = state.thumbnails[activeTab.id]
-                                if (ambientThumb != null) {
-                                    Image(
-                                        bitmap = ambientThumb,
-                                        contentDescription = null,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .graphicsLayer {
-                                                alpha = if (appDark) 0.42f else 0.36f
-                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                                    val r = 46.dp.toPx()
-                                                    renderEffect = BlurEffect(r, r, TileMode.Clamp)
-                                                }
-                                            },
-                                    )
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(
-                                            if (appDark) Color(0xFF0A0C12).copy(alpha = 0.48f)
-                                            else Color(0xFFE7ECF6).copy(alpha = 0.45f),
-                                        ),
-                                )
-                            }
-                        }
-
-                        val adjStep = dragGeo.rect.width + swipeGapPx
-                        val adjScale = (dragGeo.rect.width / rootWidthPx).coerceIn(0.05f, 1.2f)
-                        listOf(-1, +1).forEach { delta ->
-                            val peekTab = state.peekAdjacentTab(delta)
-                            val showNewTabCard = peekTab == null && delta == +1 && canSwipeToNewTab
-                            if (peekTab != null || showNewTabCard) {
-                                val adjAlpha = (1f - ((liftP - 0.14f) / 0.28f).coerceIn(0f, 1f))
-                                if (adjAlpha > 0.01f) {
-                                    val adjSnapMeta = peekTab?.let { pool.snapshotMeta(it.id) }
-                                    val adjSafeOffPx = when {
-                                        peekTab == null || peekTab.isStartPage -> 0f
-                                        adjSnapMeta?.fromPixelCopy == true -> adjSnapMeta.capturedTopInsetPx * (1f - liftP) * adjScale
-                                        else -> pool.currentTopSafeOffsetPx(peekTab.id, topSafeInsetPx) * (1f - liftP) * adjScale
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .zIndex(1.5f)
-                                            .layout { measurable, _ ->
-                                                val w = dragGeo.rect.width.roundToInt().coerceAtLeast(1)
-                                                val h = dragGeo.rect.height.roundToInt().coerceAtLeast(1)
-                                                val placeable = measurable.measure(
-                                                    androidx.compose.ui.unit.Constraints.fixed(w, h),
-                                                )
-                                                layout(w, h) {
-                                                    placeable.placeRelative(0, 0)
-                                                }
-                                            }
-                                            .graphicsLayer {
-                                                translationX = dragGeo.rect.left + delta * adjStep
-                                                translationY = dragGeo.rect.top
-                                                alpha = adjAlpha
-                                                if (dragGeo.cornerDp > 0.5f) {
-                                                    clip = true
-                                                    shape = cachedShape(dragGeo.cornerDp.roundToInt())
-                                                }
-                                            }
-                                            .background(if (appDark) Color(0xFF14171F) else Color(0xFFEEF1F7)),
-                                    ) {
-                                        AdjacentTabCardPreview(
-                                            state = state,
-                                            peekTab = peekTab,
-                                            appDark = appDark,
-                                            colors = colors,
-                                            topExtraPadding = topBarExtra,
-                                            layoutProfile = layoutProfile,
-                                            topSafeOffsetPx = adjSafeOffPx,
-                                            snapMeta = adjSnapMeta,
-                                            rootWidthPx = rootWidthPx,
-                                            rootHeightPx = rootHeightPx,
-                                            statusBarTopPx = statusBarTopPx,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    val targetRect = morphTargetRectOverride
-                        ?: cardBoundsMap[activeTab.id]
-                        ?: computeExpectedOverviewCardRect(
-                            state = state,
-                            tabId = activeTab.id,
-                            layoutProfile = layoutProfile,
-                            rootWidthPx = rootWidthPx,
-                            rootHeightPx = rootHeightPx,
-                            statusBarTopPx = topSafePx,
-                            densityPx = density.density,
-                            cutoutStartPx = cutoutStartPx,
-                            cutoutEndPx = cutoutEndPx,
+                    if (activeGesture) {
+                        StartPageBackdrop(
+                            dark = appDark, blurred = true,
+                            modifier = Modifier.fillMaxSize().zIndex(1.4f).graphicsLayer {
+                                val lift = dragGeometry?.progress ?: 0f
+                                alpha = if (horizontalPaging) 1f else 1f - ((lift - 0.03f) / 0.62f).coerceIn(0f, 0.82f)
+                            },
                         )
-                    val curReleaseStart = releaseStartRect
-                    val curClosingOverride = closingOverrideRect
-
-                    val heroRect: Rect
-                    val heroCornerDp: Float
-                    val flightProgress: Float
-                    when {
-                        dragGeo != null -> {
-                            heroRect = dragGeo.rect
-                            heroCornerDp = dragGeo.cornerDp
-                            flightProgress = computeEffectiveLiftP(curX, curY, rootHeightPx, liftDeadzonePx)
-                        }
-                        curReleaseStart != null -> {
-                            val t = ((pOverview - releaseStartP) / (1f - releaseStartP).coerceAtLeast(0.01f)).coerceIn(0f, 1f)
-                            heroRect = androidx.compose.ui.geometry.lerp(curReleaseStart, targetRect, t)
-                            heroCornerDp = lerp(releaseStartCornerDp, 18f, t)
-                            flightProgress = pOverview
-                        }
-                        curClosingOverride != null -> {
-                            val t = (pOverview / closingOverrideP.coerceAtLeast(0.01f)).coerceIn(0f, 1f)
-                            heroRect = lerpHeroRect(fullRect, curClosingOverride, t)
-                            heroCornerDp = if (t < 0.04f) lerp(0f, 34f, t / 0.04f) else lerp(34f, closingOverrideCornerDp, (t - 0.04f) / 0.96f)
-                            flightProgress = t
-                        }
-                        else -> {
-                            heroRect = lerpHeroRect(fullRect, targetRect, pOverview)
-                            heroCornerDp = if (pOverview < 0.04f) lerp(0f, 34f, pOverview / 0.04f) else lerp(34f, 18f, (pOverview - 0.04f) / 0.96f)
-                            flightProgress = pOverview
+                        for (delta in listOf(-1, 1)) {
+                            val neighbor = state.peekAdjacentTab(delta)
+                            if (neighbor == null && !(delta == 1 && canSwipeToNewTab)) continue
+                            val meta = neighbor?.let { pool.snapshotMeta(it.id) }
+                            val safe = when {
+                                neighbor == null || neighbor.isStartPage -> 0f
+                                meta?.fromPixelCopy == true && meta.capturedTopInsetPx != null -> meta.capturedTopInsetPx
+                                else -> pool.currentTopSafeOffsetPx(neighbor.id, topSafeInsetPx)
+                            }
+                            Box(Modifier.zIndex(1.5f).overviewPageLayer(
+                                aspect = overviewCardAspectRatio,
+                                pose = {
+                                    val drag = dragGeometry
+                                    val rect = drag?.rect ?: full
+                                    OverviewPagePose(
+                                        bounds = rect.translate(delta * (rect.width + swipeGapPx), 0f),
+                                        cornerDp = drag?.cornerDp ?: 0f,
+                                        progress = drag?.progress ?: 0f,
+                                    )
+                                },
+                                alpha = { 1f - (((dragGeometry?.progress ?: 0f) - 0.14f) / 0.28f).coerceIn(0f, 1f) },
+                                elevation = { if (horizontalPaging) minOf(it.cornerDp, 8f) else 0f },
+                            ).background(if (appDark) Color(0xFF14171F) else Color(0xFFEEF1F7))) {
+                                AdjacentTabCardPreview(
+                                    state, neighbor, appDark, colors, topBarExtra, layoutProfile,
+                                    topSafeOffsetPx = safe, snapMeta = meta, rootWidthPx = rootWidthPx,
+                                    rootHeightPx = rootHeightPx, statusBarTopPx = statusBarTopPx,
+                                    insetFraction = { 1f - (dragGeometry?.progress ?: 0f) },
+                                )
+                            }
                         }
                     }
 
-                    val cardW = heroRect.width.coerceAtLeast(1f)
-                    val cardH = heroRect.height.coerceAtLeast(1f)
-                    val cardShape = cachedShape(heroCornerDp.roundToInt().coerceAtLeast(0))
-                    val elevDp = (sin(flightProgress.coerceIn(0f, 1f) * PI).toFloat() * 18f).dp
-                    val safeOffPx = if (isTopDragging) dragTopSafeOffsetPx else topSafeOffsetAnim.value
-
-                    Box(
-                        modifier = Modifier
-                            .zIndex(2f)
-                            .layout { measurable, _ ->
-                                val w = cardW.roundToInt().coerceAtLeast(1)
-                                val h = cardH.roundToInt().coerceAtLeast(1)
-                                val placeable = measurable.measure(
-                                    androidx.compose.ui.unit.Constraints.fixed(w, h),
-                                )
-                                layout(w, h) {
-                                    placeable.placeRelative(0, 0)
-                                }
-                            }
-                            .graphicsLayer {
-                                translationX = heroRect.left
-                                translationY = heroRect.top
-                            }
-                            .shadow(elevation = elevDp, shape = cardShape, clip = false)
-                            .clip(cardShape),
-                    ) {
-                        if (activeTab.isStartPage) {
-                            val spTopBg = when {
-                                state.activeGroup.isPrivate -> Color(0xFF1A1B1F)
-                                appDark -> Color(0xFF141820)
-                                else -> Color(0xFFF3F5FA)
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(spTopBg)
-                                    .layout { measurable, constraints ->
-                                        val rw = rootWidthPx.roundToInt().coerceAtLeast(1)
-                                        val rh = rootHeightPx.roundToInt().coerceAtLeast(1)
-                                        val placeable = measurable.measure(
-                                            androidx.compose.ui.unit.Constraints.fixed(rw, rh),
-                                        )
-                                        layout(constraints.maxWidth, constraints.maxHeight) {
-                                            placeable.placeRelative(0, 0)
-                                        }
-                                    }
-                                    .graphicsLayer {
-                                        val s = (cardW / rootWidthPx).coerceIn(0.05f, 1.2f)
-                                        transformOrigin = TransformOrigin(0f, 0f)
-                                        scaleX = s
-                                        scaleY = s
-                                        translationY = lerp(statusBarTopPx, 0f, flightProgress) * s
-                                    },
-                            ) {
-                                StartPage(
-                                    state = state,
-                                    onOpenUrl = {},
-                                    onOpenUrlInNewTab = {},
-                                    onOpenReadingList = {},
-                                    onOpenPrivacyReport = {},
-                                    onOpenSettings = {},
-                                    topExtraPadding = topBarExtra,
-                                    layoutProfile = layoutProfile,
-                                    isPreview = true,
-                                    isPrivateOverride = state.activeGroup.isPrivate,
-                                )
-                            }
-                        } else {
-                            val thumb = state.thumbnails[activeTab.id]
-                            val snapMeta = pool.snapshotMeta(activeTab.id)
-                            if (thumb != null) {
-                                val topFillColor = snapMeta?.topEdgeColorArgb?.let(::Color) ?: webBgColor
-                                val botFillColor = snapMeta?.bottomEdgeColorArgb?.let(::Color) ?: webBgColor
-                                val startTopInset = snapMeta?.capturedTopInsetPx ?: safeOffPx
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .drawBehind {
-                                            val midY = size.height * 0.5f
-                                            drawRect(topFillColor, size = Size(size.width, midY))
-                                            drawRect(botFillColor, topLeft = Offset(0f, midY), size = Size(size.width, size.height - midY))
-                                        },
-                                ) {
-                                    Image(
-                                        bitmap = thumb,
-                                        contentDescription = activeTab.title,
-                                        alignment = Alignment.TopCenter,
-                                        contentScale = ContentScale.FillWidth,
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .graphicsLayer {
-                                                val s = (cardW / rootWidthPx).coerceIn(0.05f, 1.2f)
-                                                translationY = lerp(startTopInset, 0f, flightProgress) * s
-                                            },
-                                    )
-                                }
-                            } else {
-                                AdjacentTabCardPreview(
-                                    state = state,
-                                    peekTab = activeTab,
-                                    appDark = appDark,
-                                    colors = colors,
-                                    topExtraPadding = topBarExtra,
-                                    layoutProfile = layoutProfile,
-                                    snapMeta = snapMeta,
-                                )
-                            }
+                    if (!horizontalPaging) {
+                        val movingTab = expandingTab?.tab ?: activeTab
+                        val frame = returnPreview.takeIf { movingTab.id == activeTab.id }
+                        val meta = if (frame != null) frame.meta else pool.snapshotMeta(movingTab.id)
+                        val thumb = if (frame != null) frame.bitmap else state.thumbnails[movingTab.id]
+                        if (!livePinchPage) Box(Modifier.zIndex(2f).overviewPageLayer(overviewCardAspectRatio, pose = { pose })
+                            .background(meta?.topEdgeColorArgb?.let(::Color) ?: movingTab.themeColorArgb?.let(::Color) ?: webBgColor)) {
+                            val safe = meta?.capturedTopInsetPx ?: if (isTopDragging) dragTopSafeOffsetPx else topSafeOffsetAnim.value
+                            AdjacentTabCardPreview(
+                                state, movingTab, appDark, colors, topBarExtra, layoutProfile,
+                                topSafeOffsetPx = safe, snapMeta = meta, thumbnail = thumb,
+                                rootWidthPx = rootWidthPx, rootHeightPx = rootHeightPx, statusBarTopPx = statusBarTopPx,
+                                insetFraction = { 1f - pose.progress },
+                            )
                         }
-
-                        if (!activeGesture || flightProgress > 0.65f) {
-                            val badgeAlpha = ((flightProgress - 0.65f) / 0.35f).coerceIn(0f, 1f)
-                            if (badgeAlpha > 0.01f) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(2.dp)
-                                        .size(36.dp)
-                                        .graphicsLayer { alpha = badgeAlpha },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(26.dp)
-                                            .clip(CircleShape)
-                                            .background(Color.Black.copy(alpha = 0.48f)),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        TerraSymbolIcon(
-                                            symbol = LiquidKitSymbol.Close,
-                                            tint = Color.White,
-                                            modifier = Modifier.size(12.dp),
-                                        )
+                        if (!movingTab.isPinned && expandingTab == null) {
+                            OverviewCloseButtonFace(
+                                appDark || state.activeGroup.isPrivate,
+                                Modifier.align(AbsoluteAlignment.TopLeft).zIndex(2.1f).size(23.dp).graphicsLayer {
+                                    val frame = pose
+                                    val scale = (frame.bounds.width / target().width.coerceAtLeast(1f)).coerceIn(0.1f, 3f)
+                                    transformOrigin = TransformOrigin(0f, 0f)
+                                    scaleX = scale
+                                    scaleY = scale
+                                    translationX = frame.bounds.right - (size.width + 4.dp.toPx()) * scale
+                                    translationY = frame.bounds.top + 4.dp.toPx() * scale
+                                    if (livePinchPage && !state.isOverviewOpen) {
+                                        alpha = 0f
+                                        return@graphicsLayer
                                     }
-                                }
-                            }
+                                    val start = if (activeGesture) 0.65f else 0.15f
+                                    alpha = ((frame.progress - start) / (0.96f - start)).coerceIn(0f, 1f)
+                                },
+                            )
                         }
                     }
                 }
             }
+            } // end Unified Scene Host Box
 
-            val commitThreshold = rootWidthPx * 0.22f
+            // Top progressive blur veil lives OUTSIDE Unified Scene Host so it safely samples pageBackdrop.
+            TopProgressiveVeilHost(
+                activeTabIsStartPage = activeTab.isStartPage,
+                startPageScrollFraction = { startPageScrollFraction },
+                topSafeInsetPx = topSafeInsetPx,
+                effectiveTopSafeOffsetPx = { if (isTopDragging) dragTopSafeOffsetPx else topSafeOffsetAnim.value },
+                overviewProgress = effectiveOverviewPProvider,
+                curDragX = { if (isBarDragging) liveDragX else settleDragX.value },
+                addressEditProgress = addressEditProgress,
+                layoutProfile = layoutProfile,
+                statusBarTopDp = statusBarTopDp,
+                topBarExtra = topBarExtra,
+                tabBarMode = state.tabBarMode,
+                isToolbarHidden = state.isToolbarHidden,
+                isDark = appDark || (state.activeGroup.isPrivate && activeTab.isStartPage),
+                pageBackdrop = pageBackdrop,
+                modifier = Modifier.align(Alignment.TopCenter).zIndex(3f),
+            )
+
             val swipeStepTargetPx = swipeStepPx
             val edgeBouncePx = with(density) { 68.dp.toPx() }
-            val maxSwipeVel = rootWidthPx * 4.5f
+            val maxSwipeVel = swipeStepPx * 4.5f
             val swipeCommitSpring = remember { LiquidKitSpring.swiftUI(0.26f, 1.0f) }
             val swipeCancelSpring = remember { LiquidKitSpring.swiftUI(0.30f, 0.86f) }
-            val handleBarDragStart: () -> Unit = {
+            val handleBarDragStart: (Float) -> Unit = { addressWidthPx ->
+                saveStartPosition()
+                viewport.prepare(state, activeTab.id, gridLayout)
                 barGestureJob?.cancel()
                 barGestureJob = null
                 if (!activeTab.isStartPage) {
@@ -1378,157 +1278,115 @@ fun TerraBrowserApp(
                 }
                 if (isSettlingBarDrag) {
                     liveDragX = settleDragX.value
-                    rawDragX = settleDragX.value
                     liveDragY = settleDragY.value
                     isSettlingBarDrag = false
                 } else {
                     liveDragX = 0f
-                    rawDragX = 0f
                     liveDragY = 0f
                 }
+                barGestureTabId = activeTab.id
+                horizontalBarSwipe = addressWidthPx > 0f
+                horizontalDragGain = if (horizontalBarSwipe) swipeStepPx / (addressWidthPx + swipeGapPx) else 1f
+                dragOriginX = liveDragX
+                rawDragX = 0f
                 isBarDragging = true
             }
-            val handleBarDragDelta: (Float, Float) -> Unit = { dx, dy ->
-                if (!isBarDragging) {
-                    barGestureJob?.cancel()
-                    barGestureJob = null
-                    if (isSettlingBarDrag) {
-                        liveDragX = settleDragX.value
-                        rawDragX = settleDragX.value
-                        liveDragY = settleDragY.value
-                        isSettlingBarDrag = false
-                    }
-                    isBarDragging = true
+            val handleBarDragDelta: (Float, Float) -> Unit = drag@{ dx, dy ->
+                if (!isBarDragging || barGestureTabId != state.activeTab.id) return@drag
+                if (horizontalBarSwipe && dy != 0f) {
+                    dragOriginX = liveDragX
+                    rawDragX = 0f
+                    horizontalBarSwipe = false
+                    horizontalDragGain = 1f
                 }
                 val hasNext = state.peekAdjacentTab(+1) != null || canSwipeToNewTab
                 val hasPrev = state.peekAdjacentTab(-1) != null
                 val minValid = if (hasNext) -swipeStepTargetPx else 0f
                 val maxValid = if (hasPrev) swipeStepTargetPx else 0f
                 rawDragX += dx
+                val travel = if (horizontalBarSwipe) {
+                    val deadZone = with(density) { 12.dp.toPx() }
+                    addressBarPageTravel(rawDragX, deadZone, horizontalDragGain)
+                } else rawDragX
+                val proposedX = dragOriginX + travel
                 liveDragX = when {
-                    rawDragX < minValid -> minValid + rubberBand(rawDragX - minValid, edgeBouncePx)
-                    rawDragX > maxValid -> maxValid + rubberBand(rawDragX - maxValid, edgeBouncePx)
-                    else -> rawDragX
+                    proposedX < minValid -> minValid + rubberBand(proposedX - minValid, edgeBouncePx)
+                    proposedX > maxValid -> maxValid + rubberBand(proposedX - maxValid, edgeBouncePx)
+                    else -> proposedX
                 }
                 liveDragY = (liveDragY + dy).coerceAtMost(0f)
             }
-            val handleBarDragEnd: (Float, Float, Boolean) -> Unit = { vx, vy, allowOverview ->
+            val handleBarDragEnd: (Velocity?, Boolean) -> Unit = end@{ velocity, allowOverview ->
+                if (!isBarDragging || barGestureTabId != state.activeTab.id) return@end
+                val vx = (velocity?.x ?: 0f) * horizontalDragGain
+                val vy = if (allowOverview) velocity?.y ?: 0f else 0f
                 val endX = liveDragX
                 val endY = liveDragY
                 val liftP = if (allowOverview) computeEffectiveLiftP(endX, endY, rootHeightPx, liftDeadzonePx) else 0f
                 val dragOverviewPreview = if (liftP > 0.03f) ((liftP - 0.03f) / 0.62f).coerceIn(0f, 0.82f) else 0f
                 val clampedVx = vx.coerceIn(-maxSwipeVel, maxSwipeVel)
 
+                val projectedLift = liftP - vy * 0.14f / (rootHeightPx * 0.48f).coerceAtLeast(1f)
+                val openOverview = velocity != null && allowOverview && liftP > 0f && projectedLift >= 0.18f
+                val delta = if (velocity != null && liftP < 0.16f) {
+                    // A stopped finger travels the same fraction of the screen on the compact and wide bars.
+                    val commitDistance = if (horizontalBarSwipe) rootWidthPx * 0.25f * horizontalDragGain else swipeStepPx * 0.39f
+                    addressBarTabDelta(endX, vx, swipeStepPx, commitDistance)
+                } else 0
+                val switchTab = delta != 0 && (state.peekAdjacentTab(delta) != null || (delta == 1 && canSwipeToNewTab))
+
                 barGestureJob?.cancel()
-                barGestureJob = scope.launch {
-                    when {
-                        allowOverview && (
-                            liftP >= 0.18f ||
-                                (vy <= -420f && abs(vy) > abs(vx) * 0.95f && -endY > liftDeadzonePx * 1.2f)
-                            ) -> {
-                            val releaseGeo = computeDragLiftGeometry(
-                                endX, endY, rootWidthPx, rootHeightPx, swipeGapPx, liftDeadzonePx, overviewCardAspectRatio,
-                            )
-                            closingOverrideRect = null
-                            morphTargetRectOverride = cardBoundsMap[activeTab.id] ?: computeExpectedOverviewCardRect(
-                                state = state,
-                                tabId = activeTab.id,
-                                layoutProfile = layoutProfile,
-                                rootWidthPx = rootWidthPx,
-                                rootHeightPx = rootHeightPx,
-                                statusBarTopPx = topSafePx,
-                                densityPx = density.density,
-                                cutoutStartPx = cutoutStartPx,
-                                cutoutEndPx = cutoutEndPx,
-                            )
-                            releaseStartRect = releaseGeo.rect
-                            releaseStartCornerDp = releaseGeo.cornerDp
-                            releaseStartP = dragOverviewPreview
-                            pendingReleaseVelocity = (-vy / (rootHeightPx * 0.45f)).coerceIn(0f, 5.5f)
-                            overviewProgress.snapTo(dragOverviewPreview)
-                            isBarDragging = false
-                            isSettlingBarDrag = false
+                barGestureJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    if (openOverview) {
+                        val releaseGeo = computeDragLiftGeometry(
+                            endX, endY, rootWidthPx, rootHeightPx, swipeGapPx, liftDeadzonePx, overviewCardAspectRatio,
+                        )
+                        closingOverrideRect = null
+                        morphTargetRectOverride = null
+                        viewport.prepare(state, activeTab.id, gridLayout)
+                        releaseStartRect = releaseGeo.rect
+                        releaseStartCornerDp = releaseGeo.cornerDp
+                        releaseStartP = dragOverviewPreview
+                        releaseLiftFraction = releaseGeo.progress
+                        pendingReleaseVelocity = (-vy / (rootHeightPx * 0.45f)).coerceIn(0f, 5.5f)
+                        overviewProgress.snapTo(dragOverviewPreview)
+                        isBarDragging = false
+                        isSettlingBarDrag = false
+                        barGestureTabId = null
+                        liveDragX = 0f
+                        rawDragX = 0f
+                        liveDragY = 0f
+                        settleDragX.snapTo(0f)
+                        settleDragY.snapTo(0f)
+                        if (!activeTab.isStartPage && !pool.hasSnapshotOfCurrentPage(activeTab.id)) {
+                            pool.captureSnapshotSync(activeTab.id)
+                        }
+                        state.isOverviewOpen = true
+                    } else {
+                        // Rebase onto the selected tab before settling so the next swipe can start immediately.
+                        val landingX = if (switchTab) {
+                            barGestureTabId = state.switchAdjacentTab(delta).id
+                            endX + delta * swipeStepTargetPx
+                        } else endX
+                        settleDragX.snapTo(landingX)
+                        settleDragY.snapTo(endY)
+                        isBarDragging = false
+                        isSettlingBarDrag = true
+                        val spring = if (switchTab) swipeCommitSpring else swipeCancelSpring
+                        try {
+                            coroutineScope {
+                                launch { settleDragX.animateTo(0f, spring.spec, initialVelocity = clampedVx) }
+                                launch { settleDragY.animateTo(0f, spring.spec, initialVelocity = vy) }
+                            }
                             liveDragX = 0f
                             rawDragX = 0f
                             liveDragY = 0f
                             settleDragX.snapTo(0f)
                             settleDragY.snapTo(0f)
-                            if (!activeTab.isStartPage) {
-                                pool.ensureSnapshotForTransition(activeTab.id)
-                            }
-                            state.isOverviewOpen = true
-                        }
-                        liftP < 0.16f && (endX < -commitThreshold || vx < -480f) && (state.peekAdjacentTab(+1) != null || canSwipeToNewTab) -> {
-                            settleDragX.snapTo(endX)
-                            settleDragY.snapTo(endY)
-                            isBarDragging = false
-                            isSettlingBarDrag = true
-                            try {
-                                coroutineScope {
-                                    launch { settleDragX.animateTo(-swipeStepTargetPx, swipeCommitSpring.spec, initialVelocity = clampedVx) }
-                                    launch { settleDragY.animateTo(0f, swipeCommitSpring.spec, initialVelocity = vy) }
-                                }
-                                if (isActive) {
-                                    if (state.peekAdjacentTab(+1) != null) {
-                                        state.switchAdjacentTab(+1)
-                                    } else {
-                                        state.createTab(groupId = state.activeGroup.id, url = "", select = true, insertAfterActive = true)
-                                    }
-                                    liveDragX = 0f
-                                    rawDragX = 0f
-                                    liveDragY = 0f
-                                    settleDragX.snapTo(0f)
-                                    settleDragY.snapTo(0f)
-                                }
-                            } finally {
-                                if (isActive) {
-                                    isSettlingBarDrag = false
-                                }
-                            }
-                        }
-                        liftP < 0.16f && (endX > commitThreshold || vx > 480f) && state.peekAdjacentTab(-1) != null -> {
-                            settleDragX.snapTo(endX)
-                            settleDragY.snapTo(endY)
-                            isBarDragging = false
-                            isSettlingBarDrag = true
-                            try {
-                                coroutineScope {
-                                    launch { settleDragX.animateTo(swipeStepTargetPx, swipeCommitSpring.spec, initialVelocity = clampedVx) }
-                                    launch { settleDragY.animateTo(0f, swipeCommitSpring.spec, initialVelocity = vy) }
-                                }
-                                if (isActive) {
-                                    state.switchAdjacentTab(-1)
-                                    liveDragX = 0f
-                                    rawDragX = 0f
-                                    liveDragY = 0f
-                                    settleDragX.snapTo(0f)
-                                    settleDragY.snapTo(0f)
-                                }
-                            } finally {
-                                if (isActive) {
-                                    isSettlingBarDrag = false
-                                }
-                            }
-                        }
-                        else -> {
-                            settleDragX.snapTo(endX)
-                            settleDragY.snapTo(endY)
-                            isBarDragging = false
-                            isSettlingBarDrag = true
-                            try {
-                                coroutineScope {
-                                    launch { settleDragX.animateTo(0f, swipeCancelSpring.spec, initialVelocity = clampedVx) }
-                                    launch { settleDragY.animateTo(0f, swipeCancelSpring.spec, initialVelocity = vy) }
-                                }
-                                if (isActive) {
-                                    liveDragX = 0f
-                                    rawDragX = 0f
-                                    liveDragY = 0f
-                                }
-                            } finally {
-                                if (isActive) {
-                                    isSettlingBarDrag = false
-                                }
+                        } finally {
+                            if (isActive) {
+                                isSettlingBarDrag = false
+                                barGestureTabId = null
                             }
                         }
                     }
@@ -1539,6 +1397,7 @@ fun TerraBrowserApp(
             ChromeLayerHost(
                 state = state,
                 pool = pool,
+                collapseState = collapseState,
                 pageBackdrop = pageBackdrop,
                 layoutProfile = layoutProfile,
                 swipeStepPx = swipeStepPx,
@@ -1548,6 +1407,7 @@ fun TerraBrowserApp(
                 isSettlingBarDrag = { isSettlingBarDrag },
                 liveDragX = { liveDragX },
                 settleDragX = settleDragX,
+                onBottomControlsPositioned = { bottomControls = it },
                 onBarDragStart = handleBarDragStart,
                 onBarDragDelta = handleBarDragDelta,
                 onBarDragEnd = handleBarDragEnd,
@@ -1558,18 +1418,10 @@ fun TerraBrowserApp(
                 },
                 onOpenOverview = {
                     val launchOverview = {
+                        saveStartPosition()
                         releaseStartRect = null
-                        morphTargetRectOverride = cardBoundsMap[activeTab.id] ?: computeExpectedOverviewCardRect(
-                            state = state,
-                            tabId = activeTab.id,
-                            layoutProfile = layoutProfile,
-                            rootWidthPx = rootWidthPx,
-                            rootHeightPx = rootHeightPx,
-                            statusBarTopPx = topSafePx,
-                            densityPx = density.density,
-                            cutoutStartPx = cutoutStartPx,
-                            cutoutEndPx = cutoutEndPx,
-                        )
+                        morphTargetRectOverride = null
+                        viewport.prepare(state, activeTab.id, gridLayout)
                         state.isOverviewOpen = true
                     }
                     if (!activeTab.isStartPage) {
@@ -1645,6 +1497,28 @@ fun TerraBrowserApp(
 }
 
 @Composable
+private fun BrowserScene(
+    backdrop: io.liquidkit.LiquidKitLayerBackdrop,
+    capture: Boolean,
+    refresh: Boolean,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    Box(
+        modifier = Modifier.fillMaxSize()
+            .liquidKitBackdrop(
+                backdrop = backdrop,
+                enabled = capture,
+                scale = 0.5f,
+                frozen = !refresh,
+                minRefreshIntervalMillis = 16L,
+            ),
+        content = content,
+    )
+}
+
+private data class OverviewReturnPreview(val bitmap: ImageBitmap?, val meta: TabSnapshotMeta?)
+
+@Composable
 private fun AdjacentTabCardPreview(
     state: TerraBrowserState,
     peekTab: BrowserTab?,
@@ -1657,71 +1531,29 @@ private fun AdjacentTabCardPreview(
     rootWidthPx: Float = 0f,
     rootHeightPx: Float = 0f,
     statusBarTopPx: Float = 0f,
+    thumbnail: ImageBitmap? = peekTab?.let { state.thumbnails[it.id] },
+    insetFraction: () -> Float = { 1f },
 ) {
     val renderStartPage = peekTab?.isStartPage == true || (peekTab == null && rootWidthPx > 1f && rootHeightPx > 1f)
     if (renderStartPage && rootWidthPx > 1f && rootHeightPx > 1f) {
-        val isPrivate = state.activeGroup.isPrivate
-        val spTopBg = when {
-            isPrivate -> Color(0xFF1A1B1F)
-            appDark -> Color(0xFF141820)
-            else -> Color(0xFFF3F5FA)
-        }
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(spTopBg),
-        ) {
-            val density = LocalDensity.current
-            val targetW = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
-            val s = (targetW / rootWidthPx).coerceIn(0.05f, 1.2f)
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .layout { measurable, constraints ->
-                        val rw = rootWidthPx.roundToInt().coerceAtLeast(1)
-                        val rh = rootHeightPx.roundToInt().coerceAtLeast(1)
-                        val placeable = measurable.measure(
-                            androidx.compose.ui.unit.Constraints.fixed(rw, rh),
-                        )
-                        layout(constraints.maxWidth, constraints.maxHeight) {
-                            placeable.placeRelative(0, 0)
-                        }
-                    }
-                    .graphicsLayer {
-                        transformOrigin = TransformOrigin(0f, 0f)
-                        scaleX = s
-                        scaleY = s
-                        translationY = statusBarTopPx * s
-                    },
-            ) {
-                StartPage(
-                    state = state,
-                    onOpenUrl = {},
-                    onOpenUrlInNewTab = {},
-                    onOpenReadingList = {},
-                    onOpenPrivacyReport = {},
-                    onOpenSettings = {},
-                    topExtraPadding = topExtraPadding,
-                    layoutProfile = layoutProfile,
-                    isPreview = true,
-                    isPrivateOverride = isPrivate,
-                )
-            }
-        }
+        val topInset = statusBarTopPx + with(LocalDensity.current) { topExtraPadding.toPx() }
+        StartPageCardPreview(
+            state = state,
+            profile = layoutProfile,
+            isPrivate = state.activeGroup.isPrivate,
+            viewport = Size(rootWidthPx, rootHeightPx),
+            tabId = peekTab?.id,
+            chromeTopPadding = topExtraPadding,
+            contentOffset = { topInset * insetFraction() },
+        )
     } else if (peekTab == null || peekTab.isStartPage) {
         val isPrivate = state.activeGroup.isPrivate
-        val bg = when {
-            isPrivate -> Color(0xFF141518)
-            appDark -> Color(0xFF14171F)
-            else -> Color(0xFFEEF1F7)
-        }
         val title = if (peekTab == null) "新建标签页" else "起始页"
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(bg),
+            modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center,
         ) {
+            StartPageBackdrop(isPrivate || appDark, blurred = false, modifier = Modifier.fillMaxSize())
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -1749,7 +1581,7 @@ private fun AdjacentTabCardPreview(
             }
         }
     } else {
-        val thumb = state.thumbnails[peekTab.id]
+        val thumb = thumbnail
         if (thumb != null) {
             val peekDark = when (peekTab.adaptiveDarkMode) {
                 SiteDarkMode.ON -> true
@@ -1779,7 +1611,7 @@ private fun AdjacentTabCardPreview(
                     contentScale = ContentScale.FillWidth,
                     modifier = Modifier
                         .fillMaxSize()
-                        .graphicsLayer { translationY = topSafeOffsetPx },
+                        .graphicsLayer { translationY = topSafeOffsetPx * insetFraction() },
                 )
             }
         } else {
@@ -1830,25 +1662,32 @@ private fun OverviewLayerHost(
     pool: TerraWebViewPool,
     backdrop: io.liquidkit.LiquidKitLayerBackdrop,
     effectiveOverviewPProvider: () -> Float,
-    isHeroMorphActive: () -> Boolean,
+    hiddenCard: () -> String?,
     cardBoundsMap: MutableMap<String, Rect>,
+    gridLayout: OverviewGridLayout,
+    viewport: OverviewGridViewport,
     layoutProfile: BrowserLayoutProfile,
+    startPageTopPadding: Dp,
     onCardPicked: (tabId: String, bounds: Rect?) -> Unit,
+    onCardSpread: (ExpandingTab) -> Unit,
+    onCardSpreadEnd: (Boolean) -> Unit,
 ) {
-    val hiddenCardTabIdProvider: () -> String? = {
-        if (isHeroMorphActive()) state.activeTab.id else null
-    }
     TabOverviewScreen(
         state = state,
         pool = pool,
         backdrop = backdrop,
         overviewProgressProvider = effectiveOverviewPProvider,
         cardBoundsMap = cardBoundsMap,
+        gridLayout = gridLayout,
+        viewport = viewport,
+        startPageTopPadding = startPageTopPadding,
         onSelectTab = { picked ->
             onCardPicked(picked.id, cardBoundsMap[picked.id])
             state.selectTab(picked.id)
             state.isOverviewOpen = false
         },
+        onCardSpread = onCardSpread,
+        onCardSpreadEnd = onCardSpreadEnd,
         onCreateNewTab = { grpId ->
             state.createTab(groupId = grpId, url = "", select = true)
             state.isOverviewOpen = false
@@ -1857,7 +1696,7 @@ private fun OverviewLayerHost(
             state.isOverviewOpen = false
         },
         isBlurred = false,
-        hiddenCardTabIdProvider = hiddenCardTabIdProvider,
+        hiddenCardTabIdProvider = hiddenCard,
         layoutProfile = layoutProfile,
     )
 }
@@ -1868,7 +1707,7 @@ private fun BoxScope.TopProgressiveVeilHost(
     startPageScrollFraction: () -> Float,
     topSafeInsetPx: Float,
     effectiveTopSafeOffsetPx: () -> Float,
-    overviewProgress: Animatable<Float, AnimationVector1D>,
+    overviewProgress: () -> Float,
     curDragX: () -> Float,
     addressEditProgress: Animatable<Float, AnimationVector1D>,
     layoutProfile: BrowserLayoutProfile,
@@ -1905,12 +1744,14 @@ private fun BoxScope.TopProgressiveVeilHost(
             topSafeOffsetPx = effectiveTopSafeOffsetPx(),
             topSafeInsetPx = topSafeInsetPx,
         )
-        val pOverview = overviewProgress.value.coerceIn(0f, 1f)
+        val pOverview = overviewProgress().coerceIn(0f, 1f)
         val overviewFade = (1f - pOverview / 0.08f).coerceIn(0f, 1f)
         val dragFade = (1f - (abs(curDragX()) / 24f).coerceIn(0f, 1f))
         val dockVisibleAlpha = (1f - addressEditProgress.value * 1.6f).coerceIn(0f, 1f)
         (intrusionFraction * dockVisibleAlpha * overviewFade * dragFade).coerceIn(0f, 1f)
     }
+    val latestAlpha by rememberUpdatedState(alphaProvider)
+    val showVeil by remember { derivedStateOf { latestAlpha() > 0.01f } }
     val featherHeight = if (tabBarMode == TabBarMode.TOP && !isToolbarHidden && layoutProfile != BrowserLayoutProfile.PHONE_LANDSCAPE) {
         statusBarTopDp + topBarExtra + 26.dp
     } else {
@@ -1922,8 +1763,7 @@ private fun BoxScope.TopProgressiveVeilHost(
             .fillMaxWidth()
             .height(featherHeight)
             .layout { measurable, constraints ->
-                val a = alphaProvider()
-                if (a <= 0.01f) {
+                if (!showVeil) {
                     layout(0, 0) {}
                 } else {
                     val placeable = measurable.measure(constraints)
@@ -1955,6 +1795,7 @@ private fun BoxScope.TopProgressiveVeilHost(
 private fun BoxScope.ChromeLayerHost(
     state: TerraBrowserState,
     pool: TerraWebViewPool,
+    collapseState: State<Float>,
     pageBackdrop: io.liquidkit.LiquidKitLayerBackdrop,
     layoutProfile: BrowserLayoutProfile,
     swipeStepPx: Float,
@@ -1964,13 +1805,26 @@ private fun BoxScope.ChromeLayerHost(
     isSettlingBarDrag: () -> Boolean,
     liveDragX: () -> Float,
     settleDragX: Animatable<Float, AnimationVector1D>,
-    onBarDragStart: () -> Unit,
+    onBottomControlsPositioned: (LayoutCoordinates) -> Unit,
+    onBarDragStart: (Float) -> Unit,
     onBarDragDelta: (Float, Float) -> Unit,
-    onBarDragEnd: (Float, Float, Boolean) -> Unit,
+    onBarDragEnd: (Velocity?, Boolean) -> Unit,
     onBarTouchDown: () -> Unit = {},
     onOpenOverview: () -> Unit,
     onOpenNewTab: () -> Unit,
 ) {
+    if (state.pageZoomControlTabId != null) {
+        val tab = state.activeTab
+        if (state.pageZoomControlTabId == tab.id && !state.isOverviewOpen && !tab.isStartPage) {
+            PageZoomControl(percent = tab.pageZoom,
+                onStep = { state.stepPageZoom(tab.id, it) },
+                onDismiss = { state.pageZoomControlTabId = null })
+            return
+        }
+        LaunchedEffect(Unit) { state.pageZoomControlTabId = null }
+    }
+    val overviewProgress by rememberUpdatedState(effectiveOverviewPProvider)
+    val showTopBar by remember { derivedStateOf { overviewProgress() < 0.35f } }
     val activeGestureProvider: () -> Boolean = { isBarDragging() || isSettlingBarDrag() }
     val swipeFractionProvider: () -> Float = {
         val curDragX = if (isBarDragging()) liveDragX() else settleDragX.value
@@ -1984,12 +1838,12 @@ private fun BoxScope.ChromeLayerHost(
         } else {
             (1f - editP).coerceIn(0f, 1f)
         }
-        val overviewFade = (1f - (effectiveOverviewPProvider() / 0.30f)).coerceIn(0f, 1f)
+        val overviewFade = (1f - (effectiveOverviewPProvider() / 0.38f)).coerceIn(0f, 1f)
         editAlpha * overviewFade
     }
     val dockAlphaProvider: () -> Float = {
         val effectiveP = effectiveOverviewPProvider()
-        val dockOverviewFade = (1f - (effectiveP / 0.30f)).coerceIn(0f, 1f)
+        val dockOverviewFade = (1f - (effectiveP / 0.38f)).coerceIn(0f, 1f)
         val editAlpha = if (state.isAddressEditing) {
             (1f - editProgressProvider() * 1.6f).coerceIn(0f, 1f)
         } else {
@@ -1999,16 +1853,17 @@ private fun BoxScope.ChromeLayerHost(
     }
 
     if (layoutProfile == BrowserLayoutProfile.TABLET_LANDSCAPE) {
-        if (effectiveOverviewPProvider() < 0.35f) {
+        if (showTopBar) {
             TabletTopChrome(
                 state = state,
                 pool = pool,
+                collapseState = collapseState,
                 backdrop = pageBackdrop,
                 alphaFactorProvider = topAlphaProvider,
                 tabSwipeFractionProvider = swipeFractionProvider,
                 onBarDragStart = onBarDragStart,
                 onBarDragDelta = { dx, _ -> onBarDragDelta(dx, 0f) },
-                onBarDragEnd = { vx, _ -> onBarDragEnd(vx, 0f, false) },
+                onBarDragEnd = { onBarDragEnd(it, false) },
                 onOpenOverview = onOpenOverview,
                 onOpenNewTab = onOpenNewTab,
                 modifier = Modifier.align(Alignment.TopCenter).zIndex(5f),
@@ -2033,18 +1888,19 @@ private fun BoxScope.ChromeLayerHost(
     } else {
         if (layoutProfile != BrowserLayoutProfile.PHONE_LANDSCAPE &&
             state.tabBarMode == TabBarMode.TOP &&
-            effectiveOverviewPProvider() < 0.35f &&
+            showTopBar &&
             !state.isToolbarHidden
         ) {
             SafariTopAddressBar(
                 state = state,
                 pool = pool,
+                collapseState = collapseState,
                 backdrop = pageBackdrop,
                 alphaFactorProvider = topAlphaProvider,
                 tabSwipeFractionProvider = swipeFractionProvider,
                 onBarDragStart = onBarDragStart,
                 onBarDragDelta = { dx, _ -> onBarDragDelta(dx, 0f) },
-                onBarDragEnd = { vx, _ -> onBarDragEnd(vx, 0f, false) },
+                onBarDragEnd = { onBarDragEnd(it, false) },
                 onBarTouchDown = onBarTouchDown,
                 onOpenNewTab = onOpenNewTab,
                 modifier = Modifier.align(Alignment.TopCenter).zIndex(5f),
@@ -2054,6 +1910,7 @@ private fun BoxScope.ChromeLayerHost(
         SafariBottomDock(
             state = state,
             pool = pool,
+            collapseState = collapseState,
             backdrop = pageBackdrop,
             alphaFactorProvider = dockAlphaProvider,
             editProgressProvider = editProgressProvider,
@@ -2062,11 +1919,12 @@ private fun BoxScope.ChromeLayerHost(
             layoutProfile = layoutProfile,
             onBarDragStart = onBarDragStart,
             onBarDragDelta = onBarDragDelta,
-            onBarDragEnd = { vx, vy -> onBarDragEnd(vx, vy, true) },
+            onBarDragEnd = { onBarDragEnd(it, true) },
             onOpenOverview = onOpenOverview,
             onOpenNewTab = onOpenNewTab,
             modifier = Modifier.align(Alignment.BottomCenter).zIndex(5f),
             onBarTouchDown = onBarTouchDown,
+            onControlsPositioned = onBottomControlsPositioned,
         )
     }
 }

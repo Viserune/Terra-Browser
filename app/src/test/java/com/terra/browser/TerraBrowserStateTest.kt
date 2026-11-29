@@ -10,6 +10,7 @@ import com.terra.browser.model.SearchEngine
 import com.terra.browser.model.TabBarMode
 import com.terra.browser.model.TabSortMode
 import com.terra.browser.state.TerraBrowserState
+import com.terra.browser.ui.nextPageZoom
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -18,6 +19,126 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TerraBrowserStateTest {
+    @Test
+    fun readingSizeFollowsTheWebsiteAcrossTabsNavigationAndReopening() {
+        val state = TerraBrowserState()
+        val article = state.createTab(url = "https://reading.example/a")
+        val related = state.createTab(url = "https://READING.example:8443/b")
+        val other = state.createTab(url = "https://charts.reading.example/")
+        state.changePageZoom(article.id, 125)
+        assertEquals(125, state.tabs.first { it.id == related.id }.pageZoom)
+        assertEquals(100, state.tabs.first { it.id == other.id }.pageZoom)
+        state.closeTab(related.id)
+        state.changePageZoom(article.id, 150)
+        assertEquals(150, state.reopenClosedTab(related.id)?.pageZoom)
+        state.navigateActiveTab("https://different.example/")
+        assertEquals(100, state.activeTab.pageZoom)
+        state.navigateActiveTab("http://reading.example/c")
+        assertEquals(150, state.activeTab.pageZoom)
+        state.changePageZoom(article.id, 100)
+        assertEquals(100, state.activeTab.pageZoom)
+        assertEquals(100, state.createTab(url = "https://reading.example/d").pageZoom)
+    }
+
+    @Test
+    fun privateReadingSizeStaysInItsSession() {
+        val state = TerraBrowserState()
+        val normal = state.createTab(url = "https://news.example/")
+        state.changePageZoom(normal.id, 175)
+        val group = state.tabGroups.first { it.isPrivate }
+        val privateTab = state.createTab(group.id, "https://news.example/p")
+        assertEquals(100, privateTab.pageZoom)
+        state.changePageZoom(privateTab.id, 85)
+        val second = state.createTab(group.id, "https://news.example/q")
+        assertEquals(85, second.pageZoom)
+        assertEquals(175, state.tabs.first { it.id == normal.id }.pageZoom)
+        state.closeTab(privateTab.id)
+        state.closeTab(second.id)
+        assertEquals(100, state.createTab(group.id, "https://news.example/new").pageZoom)
+    }
+
+    @Test
+    fun readingSizeControlsUseSafariStopsAndAcceptSavedIntermediatePercentages() {
+        val stops = listOf(50, 75, 85, 100, 115, 125, 150, 175, 200, 250, 300)
+        for ((smaller, larger) in stops.zipWithNext()) {
+            assertEquals(larger, nextPageZoom(smaller, true))
+            assertEquals(smaller, nextPageZoom(larger, false))
+        }
+        assertEquals(115, nextPageZoom(110, true))
+        assertEquals(100, nextPageZoom(110, false))
+        assertEquals(300, nextPageZoom(300, true))
+        assertEquals(50, nextPageZoom(50, false))
+    }
+
+    @Test
+    fun pinningAppendsInInteractionOrderWithinTheGroup() {
+        val state = TerraBrowserState()
+        val otherGroup = state.activeTabIdByGroup.getValue("private")
+        val original = state.activeTab.id
+        val tabs = (1..4).map { state.createTab("main", "https://example.org/$it").id }
+        for (id in listOf(tabs[3], otherGroup, tabs[0], tabs[2])) state.togglePinTab(id)
+        assertEquals(listOf(tabs[3], tabs[0], tabs[2]), state.pinnedTabsInGroup("main").map { it.id })
+        assertEquals(listOf(original, tabs[1]), state.regularTabsInGroup("main").map { it.id })
+        state.togglePinTab(tabs[0])
+        state.togglePinTab(tabs[0])
+        assertEquals(listOf(tabs[3], tabs[2], tabs[0]), state.pinnedTabsInGroup("main").map { it.id })
+        assertEquals(listOf(otherGroup), state.pinnedTabsInGroup("private").map { it.id })
+    }
+
+    @Test
+    fun reopeningRestoresTabIdentityOrderAndPerPageSettings() {
+        val state = TerraBrowserState()
+        val group = state.createTabGroup("阅读")
+        val tab = state.createTab(group.id, "https://example.org/story", "报道")
+        state.updateTab(tab.id) { it.copy(isPinned = true, pageZoom = 125, requestDesktopSite = true) }
+        state.createTab(group.id, "https://example.net")
+        val originalOrder = state.tabs.filter { it.groupId == group.id }.map { it.id }
+        state.closeTab(tab.id)
+        state.selectGroup("main")
+        state.isOverviewOpen = true
+        val restored = requireNotNull(state.reopenClosedTab(tab.id))
+        assertEquals(originalOrder, state.tabs.filter { it.groupId == group.id }.map { it.id })
+        assertEquals(tab.id, state.activeTab.id)
+        assertEquals(125, restored.pageZoom)
+        assertTrue(restored.isPinned && restored.requestDesktopSite)
+        assertFalse(state.isOverviewOpen)
+        assertTrue(state.reopenClosedTab(tab.id) == null)
+    }
+
+    @Test
+    fun bulkCloseKeepsPublicWebTabsAndReopeningReplacesTheEmptyTab() {
+        val state = TerraBrowserState()
+        val group = state.createTabGroup("新闻")
+        val a = state.createTab(group.id, "https://example.org")
+        val b = state.createTab(group.id, "https://example.net")
+        state.closeOtherTabsInGroup(a.id)
+        state.closeAllTabsInGroup(group.id)
+        assertEquals(listOf(a.id, b.id), state.recentlyClosedTabs.map { it.tab.id })
+        state.reopenClosedTab(a.id)
+        assertEquals(listOf(a.id), state.tabsInGroup(group.id).map { it.id })
+        state.selectGroup("private")
+        assertTrue(state.reopenClosedTab(b.id) == null)
+        val hidden = state.createTab("private", "https://example.org/private")
+        state.closeTab(hidden.id)
+        assertEquals(listOf(b.id), state.recentlyClosedTabs.map { it.tab.id })
+        state.deleteTabGroup(group.id)
+        assertTrue(state.recentlyClosedTabs.isEmpty())
+    }
+
+    @Test
+    fun closedNavigationIsDiscardedWhenExpiredOrCleared() {
+        val state = TerraBrowserState()
+        val releases = mutableListOf<Pair<String, Boolean>>()
+        state.onTabReleased = { id, keepNavigation -> releases.add(id to keepNavigation) }
+        val closed = (0 until 25).map {
+            state.createTab("main", "https://example.org/$it").also { tab -> state.closeTab(tab.id) }.id
+        }
+        assertEquals(closed.takeLast(24).asReversed(), state.recentlyClosedTabs.map { it.tab.id })
+        assertTrue(closed.first() to false in releases)
+        state.clearHistory()
+        assertTrue(state.recentlyClosedTabs.isEmpty())
+        assertTrue(closed.all { (it to false) in releases })
+    }
 
     @Test
     fun urlNormalizationAndHostDisplayWorkCorrectly() {
@@ -53,9 +174,31 @@ class TerraBrowserStateTest {
         // Navigate it to a real page, then swipe past last tab (+1) -> should spawn a new Start Page
         state.navigateActiveTab("github.com")
         assertFalse(state.activeTab.isStartPage)
+        assertNull(state.peekAdjacentTab(-1))
+        assertNull(state.peekAdjacentTab(+1))
+        assertEquals(1, state.tabsInGroup(devGroup.id).size)
         val spawned = state.switchAdjacentTab(+1)
         assertTrue(spawned.isStartPage)
+        assertEquals(spawned.id, state.switchAdjacentTab(+1).id)
         assertEquals(2, state.tabsInGroup(devGroup.id).size)
+    }
+
+    @Test
+    fun tabSwipePreviewUsesTheSamePinnedOrderAndGroupAsTheSwitch() {
+        val state = TerraBrowserState()
+        val group = state.createTabGroup("阅读")
+        val original = state.activeTab
+        val pinned = state.createTab(group.id, "https://example.org")
+        state.togglePinTab(pinned.id)
+        state.selectTab(original.id)
+        assertEquals(pinned.id, state.peekAdjacentTab(-1)?.id)
+        assertEquals(original.id, state.activeTab.id)
+        assertEquals(pinned.id, state.switchAdjacentTab(-1).id)
+        assertNull(state.peekAdjacentTab(-1))
+        assertEquals(original.id, state.peekAdjacentTab(+1)?.id)
+        state.selectGroup("private")
+        assertNull(state.peekAdjacentTab(-1))
+        assertNull(state.peekAdjacentTab(+1))
     }
 
     @Test
@@ -206,6 +349,10 @@ class TerraBrowserStateTest {
             if (idx % 4 == 0) 0xFF141519.toInt() else 0xFF2299DD.toInt()
         }
         assertFalse(BrowserUrlUtils.isUniformBlankSample(richPageSamples))
+
+        val sparseText = blankSamples.copyOf().also { it[32] = 0xFF234C36.toInt() }
+        assertFalse(BrowserUrlUtils.isUniformBlankSample(sparseText))
+        assertFalse(BrowserUrlUtils.isUniformBlankSample(blankSamples, 0xFFDAEAFB.toInt()))
     }
 
     @Test

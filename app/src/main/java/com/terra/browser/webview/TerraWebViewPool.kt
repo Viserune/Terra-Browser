@@ -12,6 +12,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Parcel
+import android.os.SystemClock
+import android.util.LruCache
 import android.view.PixelCopy
 import android.view.View
 import android.view.ViewGroup
@@ -23,8 +25,14 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.webkit.ScriptHandler
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.terra.browser.downloads.TerraDownloads
 import com.terra.browser.model.BrowserTab
 import com.terra.browser.model.BrowserUrlUtils
@@ -34,12 +42,14 @@ import com.terra.browser.state.TerraBrowserState
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URL
+import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 data class TabSnapshotMeta(
-    val capturedTopInsetPx: Float,
+    val capturedTopInsetPx: Float?,
     val topEdgeColorArgb: Int,
     val bottomEdgeColorArgb: Int,
     val fromPixelCopy: Boolean,
@@ -63,17 +73,28 @@ class TerraWebViewPool(
         var lastCommittedBaseUrl: String = "",
         var lastDesktopMode: Boolean = false,
         var lastZoom: Int = 100,
+        var zoomOrigin: String? = null,
+        var zoomScript: ScriptHandler? = null,
         var lastDarkCss: Boolean = false,
         var lastBottomSafeInsetDp: Int = 0,
         var lastUsedAt: Long = System.currentTimeMillis(),
         var currentLoadFinished: Boolean = true,
-    )
+        var documentGeneration: Long = 0L,
+        var documentVisible: Boolean = false,
+        var lastHistoryIndex: Int = -1,
+        var requestedHistoryIndex: Int? = null,
+    ) {
+        var visualStateGeneration by mutableStateOf<Long?>(null)
+    }
 
     private val entries = LinkedHashMap<String, PoolEntry>()
     private val savedStateCache = HashMap<String, ByteArray>()
     private val lastSnapshotAtMs = HashMap<String, Long>()
     private val thumbnailUrls = HashMap<String, String>()
     private val snapshotMetaMap = HashMap<String, TabSnapshotMeta>()
+    private val historyFrames = object : LruCache<HistoryPage, HistoryFrame>(16 * 1024 * 1024) {
+        override fun sizeOf(key: HistoryPage, value: HistoryFrame): Int = value.bitmap.allocationByteCount
+    }
     private val pendingSnapshotRunnables = HashMap<String, Runnable>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
@@ -84,6 +105,12 @@ class TerraWebViewPool(
 
     val downloads: TerraDownloads = TerraDownloads(context)
     private var readerScriptCache: String? = null
+    private val viewportZoomScript by lazy(LazyThreadSafetyMode.NONE) {
+        context.assets.open("viewport-zoom.js").bufferedReader().use { it.readText() }
+    }
+    private val supportsDocumentStart by lazy(LazyThreadSafetyMode.NONE) {
+        WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+    }
 
     @Volatile
     var isTransitionActive: Boolean = false
@@ -94,6 +121,7 @@ class TerraWebViewPool(
     fun snapshotMeta(tabId: String): TabSnapshotMeta? = snapshotMetaMap[tabId]
 
     init {
+        state.onTabReleased = ::releaseTab
         preloadCachedThumbnails()
     }
 
@@ -104,15 +132,18 @@ class TerraWebViewPool(
     }
 
     private fun preloadCachedThumbnails() {
-        val tabIds = state.tabs.map { it.id }
+        val cachedUrls = state.tabs.associate { it.id to it.url }
         runIo {
-            val loadedThumbs = mutableListOf<Pair<String, ImageBitmap>>()
+            val loadedThumbs = mutableListOf<Triple<String, ImageBitmap, TabSnapshotMeta>>()
             val loadedIcons = mutableListOf<Pair<String, ImageBitmap>>()
-            tabIds.forEach { id ->
+            cachedUrls.keys.forEach { id ->
                 val f = File(thumbsDir, "$id.jpg")
                 if (f.exists()) {
                     runCatching { BitmapFactory.decodeFile(f.absolutePath) }.getOrNull()?.let { bmp ->
-                        loadedThumbs.add(id to bmp.asImageBitmap())
+                        // Older cached JPEGs contain the page crop but no window inset.
+                        // Recover both edge colors before publishing the image to the grid.
+                        val meta = TabSnapshotMeta(null, sampleEdgeRowColor(bmp, true), sampleEdgeRowColor(bmp, false), false)
+                        loadedThumbs.add(Triple(id, bmp.asImageBitmap(), meta))
                     }
                 }
                 val iconFile = File(faviconsDir, "$id.png")
@@ -124,13 +155,15 @@ class TerraWebViewPool(
             }
             if (loadedThumbs.isNotEmpty() || loadedIcons.isNotEmpty()) {
                 mainHandler.post {
-                    loadedThumbs.forEach { (id, img) ->
-                        if (!state.thumbnails.containsKey(id)) {
+                    val currentUrls = state.tabs.associate { it.id to it.url }
+                    loadedThumbs.forEach { (id, img, meta) ->
+                        if (currentUrls[id] == cachedUrls[id] && !state.thumbnails.containsKey(id)) {
+                            snapshotMetaMap[id] = meta
                             state.thumbnails[id] = img
                         }
                     }
                     loadedIcons.forEach { (id, img) ->
-                        if (!state.favicons.containsKey(id)) {
+                        if (currentUrls[id] == cachedUrls[id] && !state.favicons.containsKey(id)) {
                             state.favicons[id] = img
                         }
                     }
@@ -143,17 +176,10 @@ class TerraWebViewPool(
     fun obtain(
         tab: BrowserTab,
         appDark: Boolean,
-        onScrollDelta: (dy: Int, scrollY: Int) -> Unit,
     ): TerraWebView {
         val existing = entries[tab.id]
         if (existing != null) {
             existing.lastUsedAt = System.currentTimeMillis()
-            existing.webView.onScrollDelta = { dy, scrollY ->
-                onScrollDelta(dy, scrollY)
-                if (kotlin.math.abs(dy) > 4) {
-                    scheduleSnapshot(tab.id, delayMs = 450L)
-                }
-            }
             applyTabSettings(existing, tab, appDark)
             return existing.webView
         }
@@ -173,19 +199,20 @@ class TerraWebViewPool(
             settings.allowFileAccess = false
             settings.userAgentString = mobileUserAgent(settings.userAgentString)
             CookieManager.getInstance().setAcceptCookie(true)
-            isVerticalScrollBarEnabled = true
+            isVerticalScrollBarEnabled = false
             isHorizontalScrollBarEnabled = false
+        }
+        if (supportsDocumentStart) {
+            WebViewCompat.addDocumentStartJavaScript(wv, viewportZoomScript, setOf("*"))
         }
 
         val entry = PoolEntry(
             webView = wv,
             lastDesktopMode = tab.requestDesktopSite,
-            lastZoom = tab.pageZoom,
         )
         entries[tab.id] = entry
 
-        wv.onScrollDelta = { dy, scrollY ->
-            onScrollDelta(dy, scrollY)
+        wv.onViewportScrolled = { dy ->
             if (kotlin.math.abs(dy) > 4) {
                 scheduleSnapshot(tab.id, delayMs = 450L)
             }
@@ -250,6 +277,7 @@ class TerraWebViewPool(
             }
 
             override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
+                if (entries[tab.id] !== entry) return
                 val src = icon ?: return
                 val copy = runCatching {
                     src.copy(Bitmap.Config.ARGB_8888, false)
@@ -291,6 +319,11 @@ class TerraWebViewPool(
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val target = request?.url?.toString() ?: return false
+                if (request.isForMainFrame) {
+                    preserveHistoryFrame(tab.id, entry)
+                    val group = state.tabs.firstOrNull { it.id == tab.id }?.groupId ?: tab.groupId
+                    preparePageZoom(entry, target, state.pageZoomFor(target, group))
+                }
                 return !(target.startsWith("http://") || target.startsWith("https://"))
             }
 
@@ -298,6 +331,21 @@ class TerraWebViewPool(
                 super.doUpdateVisitedHistory(view, url, isReload)
                 val safeUrl = url?.takeIf { it.startsWith("http://") || it.startsWith("https://") } ?: return
                 entry.loadedUrl = safeUrl
+                val history = entry.webView.copyBackForwardList()
+                val index = history.currentIndex
+                if (index >= 0) {
+                    val newBranch = entry.lastHistoryIndex >= 0 && index > entry.lastHistoryIndex &&
+                        index != entry.requestedHistoryIndex && !isReload
+                    for (key in historyFrames.snapshot().keys) {
+                        if (key.tabId == tab.id && (key.index >= history.size ||
+                                (newBranch && key.index >= index) || (key.index == index && key.url != safeUrl))) {
+                            historyFrames.remove(key)
+                        }
+                    }
+                    entry.lastHistoryIndex = index
+                    entry.requestedHistoryIndex = null
+                }
+                if (entry.documentVisible) (view?.parent as? HistorySwipeLayout)?.onDocumentVisible(view)
                 state.updateTab(tab.id) { current ->
                     current.copy(
                         url = safeUrl,
@@ -315,6 +363,10 @@ class TerraWebViewPool(
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 val safeUrl = url ?: return
+                (view?.parent as? HistorySwipeLayout)?.onDocumentStarted(view)
+                entry.documentGeneration++
+                entry.documentVisible = false
+                entry.visualStateGeneration = null
                 entry.currentLoadFinished = false
                 val nextBase = safeUrl.substringBefore('#')
                 val isNewPage = nextBase != entry.lastCommittedBaseUrl
@@ -341,6 +393,13 @@ class TerraWebViewPool(
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
                 super.onPageCommitVisible(view, url)
+                if (entries[tab.id] !== entry) return
+                entry.documentVisible = url != null && url.substringBefore('#') == view?.url?.substringBefore('#')
+                if (entry.documentVisible) {
+                    applyDocumentZoom(entry, tab.id, url.orEmpty())
+                    entry.visualStateGeneration = entry.documentGeneration
+                    (view?.parent as? HistorySwipeLayout)?.onDocumentVisible(view)
+                }
                 val twv = view as? TerraWebView
                 twv?.resetTopSafeOffsetIfAtTop()
                 if (!url.isNullOrBlank()) {
@@ -355,6 +414,12 @@ class TerraWebViewPool(
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 val safeUrl = url ?: return
+                // Restored and error documents can finish without a separate commit callback.
+                // The host still waits for Chromium's visual-state callback and a screen draw.
+                if (safeUrl.substringBefore('#') == view?.url?.substringBefore('#')) {
+                    if (!entry.documentVisible) applyDocumentZoom(entry, tab.id, safeUrl)
+                    entry.visualStateGeneration = entry.documentGeneration
+                }
                 entry.currentLoadFinished = true
                 entry.loadedUrl = safeUrl
                 entry.lastCommittedBaseUrl = safeUrl.substringBefore('#')
@@ -381,6 +446,7 @@ class TerraWebViewPool(
                 entry.lastDarkCss = shouldInjectDark
                 injectBottomSafeAreaCss(view, entry.lastBottomSafeInsetDp)
                 if (state.extendWebsiteTint) {
+                    val generation = entry.documentGeneration
                     view?.evaluateJavascript(
                         """
                         (function(){
@@ -392,6 +458,9 @@ class TerraWebViewPool(
                         })();
                         """.trimIndent(),
                     ) { result ->
+                        if (entries[tab.id] !== entry || entry.documentGeneration != generation || view.url != safeUrl) {
+                            return@evaluateJavascript
+                        }
                         val parsed = BrowserUrlUtils.parseCssColorArgb(result)
                         val resolved = if (parsed != null && shouldInjectDark) {
                             val r = ((parsed shr 16) and 0xFF).toInt()
@@ -456,9 +525,8 @@ class TerraWebViewPool(
         skipLoadUrl: Boolean = false,
     ) {
         val wv = entry.webView
-        if (entry.lastZoom != tab.pageZoom) {
-            wv.settings.textZoom = tab.pageZoom.coerceIn(50, 200)
-            entry.lastZoom = tab.pageZoom
+        if (preparePageZoom(entry, tab.url, tab.pageZoom) && entry.documentVisible) {
+            applyDocumentZoom(entry, tab.id, tab.url, keepPosition = true)
         }
         if (entry.lastDesktopMode != tab.requestDesktopSite) {
             entry.lastDesktopMode = tab.requestDesktopSite
@@ -477,12 +545,58 @@ class TerraWebViewPool(
             injectDarkModeCss(wv, wantDarkCss)
         }
         if (!skipLoadUrl && tab.url.isNotBlank() && entry.loadedUrl != tab.url && wv.url != tab.url) {
+            preserveHistoryFrame(tab.id, entry)
             entry.loadedUrl = tab.url
             if (tab.url.substringBefore('#') != entry.lastCommittedBaseUrl) {
+                entry.visualStateGeneration = null
                 wv.resetTopSafeOffset()
             }
             wv.loadUrl(tab.url)
         }
+    }
+
+    private fun zoomOrigin(url: String): String? {
+        val host = BrowserUrlUtils.websiteHost(url) ?: return null
+        if ('*' in host) return null
+        val address = runCatching { URL(url) }.getOrNull() ?: return null
+        if (address.port !in -1..65535) return null
+        val originHost = if (address.host.endsWith('.')) "$host." else host
+        val port = if (address.port >= 0 && address.port != address.defaultPort) ":${address.port}" else ""
+        return "${address.protocol}://$originHost$port"
+    }
+
+    private fun zoomCommand(percent: Int, keepPosition: Boolean = false) =
+        "var setZoom = document[Symbol.for('com.terra.browser.viewportZoom')]; " +
+            "if (typeof setZoom === 'function') setZoom($percent, $keepPosition);"
+
+    private fun preparePageZoom(entry: PoolEntry, url: String, percent: Int): Boolean {
+        if (percent == 100 && entry.lastZoom == 100) return false
+        val scope = if (percent == 100) null else zoomOrigin(url)
+        if (entry.lastZoom == percent && entry.zoomOrigin == scope) return false
+        entry.zoomScript?.remove()
+        entry.zoomOrigin = scope
+        entry.lastZoom = percent
+        entry.zoomScript = if (supportsDocumentStart && scope != null) {
+            try {
+                WebViewCompat.addDocumentStartJavaScript(entry.webView,
+                    "(() => { if (window !== window.top) return; ${zoomCommand(percent)} })();", setOf(scope))
+            } catch (_: IllegalArgumentException) {
+                // Providers can reject nonstandard hostnames. The commit callback checks the live origin.
+                null
+            }
+        } else null
+        return true
+    }
+
+    private fun applyDocumentZoom(entry: PoolEntry, tabId: String, url: String, keepPosition: Boolean = false) {
+        val tab = state.tabs.firstOrNull { it.id == tabId } ?: return
+        val origin = zoomOrigin(url) ?: return
+        val percent = state.pageZoomFor(url, tab.groupId)
+        preparePageZoom(entry, url, percent)
+        // The URL can change between the UI callback and JavaScript execution, including redirects.
+        val install = if (supportsDocumentStart) "" else viewportZoomScript
+        entry.webView.evaluateJavascript(
+            "(() => { if (location.origin !== ${JSONObject.quote(origin)}) return; $install\n${zoomCommand(percent, keepPosition)} })();", null)
     }
 
     private fun resolveDarkCss(tab: BrowserTab, appDark: Boolean): Boolean = when (tab.adaptiveDarkMode) {
@@ -661,10 +775,29 @@ class TerraWebViewPool(
         return if (wv.scrollY > 0) 0f else wv.currentTopSafeOffsetPx
     }
 
-    fun isTabLoadedAndAttached(tabId: String): Boolean {
+    internal fun visualStateGeneration(tabId: String, view: TerraWebView): Long? =
+        entries[tabId]?.takeIf { it.webView === view }?.visualStateGeneration
+
+    @Suppress("DEPRECATION") // WebView's provider knows the effective minimum for this document and viewport.
+    internal fun atMinimumZoom(tabId: String): Boolean {
         val entry = entries[tabId] ?: return false
-        val wv = entry.webView
-        return wv.isAttachedToWindow && wv.width > 0 && wv.height > 0 && wv.progress >= 30
+        return entry.visualStateGeneration != null && entry.webView.isShown && !entry.webView.canZoomOut()
+    }
+
+    internal fun checkOverviewPinch(tabId: String, reply: (Boolean?) -> Unit) {
+        val entry = entries[tabId]
+        if (entry == null || !atMinimumZoom(tabId)) {
+            reply(false)
+            return
+        }
+        val generation = entry.documentGeneration
+        entry.webView.evaluateJavascript(
+            "(() => { var check = document[Symbol.for('com.terra.browser.allowsOverviewPinch')]; " +
+                "return typeof check === 'function' && check(); })()",
+        ) { result ->
+            if (entries[tabId] !== entry || generation != entry.documentGeneration) reply(false)
+            else reply(when (result) { "true" -> true; "null" -> null; else -> false })
+        }
     }
 
     fun captureSnapshotBeforeHide(tabId: String) {
@@ -693,10 +826,15 @@ class TerraWebViewPool(
         mainHandler.postDelayed(task, delayMs)
     }
 
-    fun hasFreshSnapshot(tabId: String, maxAgeMs: Long = 1500L): Boolean {
+    fun hasSnapshotOfCurrentPage(tabId: String): Boolean {
         val entry = entries[tabId] ?: return state.thumbnails.containsKey(tabId)
         val currentUrl = entry.webView.url.orEmpty().ifBlank { entry.loadedUrl }
-        if (!state.thumbnails.containsKey(tabId) || thumbnailUrls[tabId] != currentUrl) return false
+        return state.thumbnails.containsKey(tabId) && thumbnailUrls[tabId] == currentUrl
+    }
+
+    fun hasFreshSnapshot(tabId: String, maxAgeMs: Long = 1500L): Boolean {
+        if (!hasSnapshotOfCurrentPage(tabId)) return false
+        if (entries[tabId] == null) return true
         val lastAt = lastSnapshotAtMs[tabId] ?: 0L
         return (System.currentTimeMillis() - lastAt) <= maxAgeMs
     }
@@ -766,6 +904,20 @@ class TerraWebViewPool(
             thumbnailUrls[tabId] = currentUrl
             lastSnapshotAtMs[tabId] = System.currentTimeMillis()
             snapshotMetaMap[tabId] = meta
+            val entry = entries[tabId]
+            if (entry != null && entry.documentVisible) {
+                val view = entry.webView
+                val list = view.copyBackForwardList()
+                if (list.currentIndex >= 0 && list.currentItem?.url == currentUrl) {
+                    val top = if (meta.fromPixelCopy && meta.capturedTopInsetPx != null) {
+                        val location = IntArray(2)
+                        view.getLocationInWindow(location)
+                        (meta.capturedTopInsetPx - location[1]).coerceAtLeast(0f)
+                    } else 0f
+                    val key = HistoryPage(tabId, list.currentIndex, currentUrl)
+                    storeHistoryFrame(key, view, bitmap, top, meta.topEdgeColorArgb, meta.bottomEdgeColorArgb)
+                }
+            }
         }
         runIo {
             runCatching {
@@ -785,6 +937,9 @@ class TerraWebViewPool(
         if (!spec.canPixelCopy || spec.activeTabId != tabId) return false
         val entry = entries[tabId] ?: return false
         val wv = entry.webView
+        val historyLayout = wv.parent as? HistorySwipeLayout
+        if (historyLayout?.inTransition == true) return false
+        val historyGeneration = historyLayout?.transitionGeneration
         if (!wv.isAttachedToWindow || wv.visibility != View.VISIBLE || wv.width <= 0 || wv.height <= 0) {
             return false
         }
@@ -810,6 +965,8 @@ class TerraWebViewPool(
         val destBmp = runCatching { Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888) }.getOrNull()
             ?: return false
         val currentUrl = wv.url.orEmpty().ifBlank { entry.loadedUrl }
+        val generation = entry.documentGeneration
+        val documentWasVisible = entry.documentVisible
         val srcRect = AndroidRect(wvLeft, cropTop, wvRight, cropBottom)
 
         val requested = runCatching {
@@ -818,27 +975,29 @@ class TerraWebViewPool(
                 srcRect,
                 destBmp,
                 { result ->
-                    if (result == PixelCopy.SUCCESS) {
-                        if (!isBitmapUniformBlank(destBmp)) {
-                            val topColor = sampleEdgeRowColor(destBmp, topRow = true)
-                            val botColor = sampleEdgeRowColor(destBmp, topRow = false)
-                            commitCapturedBitmap(
-                                tabId = tabId,
-                                currentUrl = currentUrl,
-                                bitmap = destBmp,
-                                meta = TabSnapshotMeta(
-                                    capturedTopInsetPx = cropTop.toFloat(),
-                                    topEdgeColorArgb = topColor,
-                                    bottomEdgeColorArgb = botColor,
-                                    fromPixelCopy = true,
-                                ),
-                            )
-                        } else {
-                            destBmp.recycle()
-                        }
+                    val sameDocument = entries[tabId] === entry && entry.documentGeneration == generation &&
+                        wv.url.orEmpty().ifBlank { entry.loadedUrl } == currentUrl
+                    val visibleSpec = pixelCopySpecProvider?.invoke()
+                    val stillOnScreen = visibleSpec?.canPixelCopy == true && visibleSpec.activeTabId == tabId &&
+                        (wv.parent as? HistorySwipeLayout)?.inTransition != true &&
+                        historyGeneration == (wv.parent as? HistorySwipeLayout)?.transitionGeneration
+                    if (sameDocument && stillOnScreen && result == PixelCopy.SUCCESS &&
+                        (documentWasVisible || !isBitmapUniformBlank(destBmp))
+                    ) {
+                        commitCapturedBitmap(
+                            tabId = tabId,
+                            currentUrl = currentUrl,
+                            bitmap = destBmp,
+                            meta = TabSnapshotMeta(
+                                capturedTopInsetPx = cropTop.toFloat(),
+                                topEdgeColorArgb = sampleEdgeRowColor(destBmp, topRow = true),
+                                bottomEdgeColorArgb = sampleEdgeRowColor(destBmp, topRow = false),
+                                fromPixelCopy = true,
+                            ),
+                        )
                     } else {
                         destBmp.recycle()
-                        if (force && !state.thumbnails.containsKey(tabId)) {
+                        if (sameDocument && stillOnScreen && force && !state.thumbnails.containsKey(tabId)) {
                             captureSnapshotSync(tabId, force = true)
                         }
                     }
@@ -854,35 +1013,39 @@ class TerraWebViewPool(
         return requested
     }
 
-    fun captureSnapshotSync(tabId: String, force: Boolean = true): ImageBitmap? {
-        val entry = entries[tabId] ?: return state.thumbnails[tabId]
-        val wv = entry.webView
+    private fun renderViewport(wv: TerraWebView): Bitmap? {
         val w = wv.width
         val h = wv.height
-        if (w <= 0 || h <= 0 || wv.contentHeight <= 0) return state.thumbnails[tabId]
-        if (wv.visibility != View.VISIBLE || !wv.isAttachedToWindow) {
-            return state.thumbnails[tabId]
-        }
-        val currentUrl = wv.url.orEmpty().ifBlank { entry.loadedUrl }
+        if (w <= 0 || h <= 0 || wv.contentHeight <= 0) return null
         val scale = minOf(1f, 440f / w.toFloat(), 880f / h.toFloat()).coerceIn(0.2f, 1f)
         val bmpW = (w * scale).roundToInt().coerceAtLeast(1)
         val bmpH = (h * scale).roundToInt().coerceAtLeast(1)
-        val bitmap = runCatching {
+        return runCatching {
             Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888).also { bmp ->
                 val canvas = Canvas(bmp)
                 canvas.scale(scale, scale)
                 canvas.translate(-wv.scrollX.toFloat(), -wv.scrollY.toFloat())
                 wv.draw(canvas)
             }
-        }.getOrNull() ?: return state.thumbnails[tabId]
+        }.getOrNull()
+    }
+
+    fun captureSnapshotSync(tabId: String, force: Boolean = true): ImageBitmap? {
+        val entry = entries[tabId] ?: return state.thumbnails[tabId]
+        val wv = entry.webView
+        if ((wv.parent as? HistorySwipeLayout)?.inTransition == true) return state.thumbnails[tabId]
+        if (wv.visibility != View.VISIBLE || !wv.isAttachedToWindow) {
+            return state.thumbnails[tabId]
+        }
+        val currentUrl = wv.url.orEmpty().ifBlank { entry.loadedUrl }
+        val bitmap = renderViewport(wv) ?: return state.thumbnails[tabId]
 
         if (isBitmapUniformBlank(bitmap)) {
-            val sameUrlCached = state.thumbnails.containsKey(tabId) && thumbnailUrls[tabId] == currentUrl
             bitmap.recycle()
             if (!force && wv.progress in 1..99) {
                 scheduleSnapshot(tabId, delayMs = 600L)
             }
-            return if (sameUrlCached || force) state.thumbnails[tabId] else state.thumbnails[tabId]
+            return state.thumbnails[tabId]
         }
 
         val topColor = sampleEdgeRowColor(bitmap, topRow = true)
@@ -924,26 +1087,13 @@ class TerraWebViewPool(
     }
 
     private fun isBitmapUniformBlank(bitmap: Bitmap): Boolean {
-        val bmpW = bitmap.width
-        val bmpH = bitmap.height
-        if (bmpW <= 0 || bmpH <= 0) return true
-        val samples = IntArray(64)
-        val lumaBuckets = HashSet<Int>(16)
-        var idx = 0
-        for (gy in 0 until 8) {
-            val py = ((bmpH - 1) * (gy + 0.5f) / 8f).toInt().coerceIn(0, bmpH - 1)
-            for (gx in 0 until 8) {
-                val px = ((bmpW - 1) * (gx + 0.5f) / 8f).toInt().coerceIn(0, bmpW - 1)
-                val pixel = bitmap.getPixel(px, py)
-                samples[idx++] = pixel
-                val luma = (((pixel shr 16) and 0xFF) * 3 + ((pixel shr 8) and 0xFF) * 6 + (pixel and 0xFF)) / 10
-                lumaBuckets.add(luma / 16)
-            }
+        val background = bitmap.getPixel(0, 0)
+        val row = IntArray(bitmap.width)
+        for (y in 0 until bitmap.height step 4) {
+            bitmap.getPixels(row, 0, row.size, 0, y, row.size, 1)
+            if (!BrowserUrlUtils.isUniformBlankSample(row, background)) return false
         }
-        val topUniform = BrowserUrlUtils.isUniformBlankSample(samples.copyOfRange(0, 16))
-        val bottomUniform = BrowserUrlUtils.isUniformBlankSample(samples.copyOfRange(16, 64))
-        return BrowserUrlUtils.isUniformBlankSample(samples) ||
-            (topUniform && bottomUniform && lumaBuckets.size <= 3)
+        return true
     }
 
     fun saveTabStateDeferred(tabId: String) {
@@ -1033,39 +1183,85 @@ class TerraWebViewPool(
         }.getOrDefault(emptyList())
     }
 
-    fun goBackOrForward(tabId: String, steps: Int) {
-        if (steps == 0) return
-        val wv = entries[tabId]?.webView ?: return
-        runCatching {
-            if (wv.canGoBackOrForward(steps)) {
-                wv.goBackOrForward(steps)
+    private fun storeHistoryFrame(
+        key: HistoryPage, view: TerraWebView, bitmap: Bitmap, top: Float, topColor: Int, bottomColor: Int,
+    ) {
+        historyFrames.put(key, HistoryFrame(
+            bitmap = bitmap,
+            topOffsetOverWidth = (top + view.translationY) / view.width.coerceAtLeast(1),
+            topColor = topColor,
+            bottomColor = bottomColor,
+            scrollX = view.scrollX,
+            scrollY = view.scrollY,
+            viewportWidth = view.width,
+            viewportHeight = view.height,
+        ))
+    }
+
+    private fun preserveHistoryFrame(tabId: String, entry: PoolEntry) {
+        val view = entry.webView
+        if (!entry.documentVisible || !view.isAttachedToWindow || view.visibility != View.VISIBLE ||
+            (view.parent as? HistorySwipeLayout)?.inTransition == true) return
+        val list = view.copyBackForwardList()
+        val url = list.currentItem?.url ?: return
+        if (url != view.url) return
+        val key = HistoryPage(tabId, list.currentIndex, url)
+        val frame = historyFrames.get(key)
+        if (frame == null || frame.scrollX != view.scrollX || frame.scrollY != view.scrollY ||
+            frame.viewportWidth != view.width || frame.viewportHeight != view.height ||
+            SystemClock.uptimeMillis() - frame.capturedAtMs > 250L) {
+            val bitmap = renderViewport(view) ?: return
+            if (frame != null && isBitmapUniformBlank(bitmap)) {
+                bitmap.recycle()
+                return
             }
+            storeHistoryFrame(key, view, bitmap, 0f, sampleEdgeRowColor(bitmap, true), sampleEdgeRowColor(bitmap, false))
         }
     }
 
-    fun goBack(tabId: String): Boolean {
-        val wv = entries[tabId]?.webView ?: return false
-        return runCatching {
-            if (wv.canGoBack()) {
-                wv.goBack()
-                true
-            } else {
-                false
-            }
-        }.getOrDefault(false)
+    internal fun prepareHistorySwipe(tabId: String, step: Int): HistorySwipe? {
+        val entry = entries[tabId] ?: return null
+        val list = entry.webView.copyBackForwardList()
+        val from = list.currentIndex
+        val to = from + step
+        if (from < 0 || to !in 0 until list.size) return null
+        val source = HistoryPage(tabId, from, list.currentItem?.url ?: return null)
+        val item = list.getItemAtIndex(to) ?: return null
+        val target = HistoryPage(tabId, to, item.url ?: return null)
+        preserveHistoryFrame(tabId, entry)
+        fun frameFor(page: HistoryPage) = historyFrames.get(page)?.takeIf {
+            it.viewportWidth == entry.webView.width && it.viewportHeight == entry.webView.height
+        }
+        return HistorySwipe(
+            from = source,
+            to = target,
+            title = item.title?.takeIf { it.isNotBlank() } ?: BrowserUrlUtils.displayHost(target.url),
+            sourceFrame = frameFor(source),
+            targetFrame = frameFor(target),
+        )
     }
 
-    fun goForward(tabId: String): Boolean {
-        val wv = entries[tabId]?.webView ?: return false
-        return runCatching {
-            if (wv.canGoForward()) {
-                wv.goForward()
-                true
-            } else {
-                false
-            }
-        }.getOrDefault(false)
+    internal fun commitHistorySwipe(swipe: HistorySwipe): Boolean {
+        val view = entries[swipe.from.tabId]?.webView ?: return false
+        val list = view.copyBackForwardList()
+        if (list.currentIndex != swipe.from.index || list.currentItem?.url != swipe.from.url ||
+            swipe.to.index !in 0 until list.size || list.getItemAtIndex(swipe.to.index)?.url != swipe.to.url) return false
+        return goBackOrForward(swipe.from.tabId, swipe.step)
     }
+
+    fun goBackOrForward(tabId: String, steps: Int): Boolean {
+        val entry = entries[tabId] ?: return false
+        val view = entry.webView
+        if (steps == 0 || !view.canGoBackOrForward(steps)) return false
+        preserveHistoryFrame(tabId, entry)
+        entry.requestedHistoryIndex = view.copyBackForwardList().currentIndex + steps
+        view.goBackOrForward(steps)
+        return true
+    }
+
+    fun goBack(tabId: String): Boolean = goBackOrForward(tabId, -1)
+
+    fun goForward(tabId: String): Boolean = goBackOrForward(tabId, 1)
 
     fun reload(tabId: String) {
         runCatching { entries[tabId]?.webView?.reload() }
@@ -1131,7 +1327,9 @@ class TerraWebViewPool(
         }
     }
 
-    fun evictTab(tabId: String) {
+    private fun releaseTab(tabId: String, keepNavigation: Boolean) {
+        historyFrames.snapshot().keys.filter { it.tabId == tabId }.forEach { historyFrames.remove(it) }
+        if (keepNavigation) saveTabState(tabId)
         pendingSnapshotRunnables.remove(tabId)?.let { mainHandler.removeCallbacks(it) }
         lastSnapshotAtMs.remove(tabId)
         thumbnailUrls.remove(tabId)
@@ -1141,12 +1339,12 @@ class TerraWebViewPool(
             (removed.webView.parent as? ViewGroup)?.removeView(removed.webView)
             removed.webView.destroy()
         }
-        savedStateCache.remove(tabId)
+        if (!keepNavigation) savedStateCache.remove(tabId)
         state.favicons.remove(tabId)
         runIo {
             runCatching { File(thumbsDir, "$tabId.jpg").delete() }
             runCatching { File(faviconsDir, "$tabId.png").delete() }
-            runCatching { File(statesDir, "$tabId.bin").delete() }
+            if (!keepNavigation) runCatching { File(statesDir, "$tabId.bin").delete() }
         }
     }
 
@@ -1160,6 +1358,7 @@ class TerraWebViewPool(
     }
 
     fun destroyAll() {
+        state.onTabReleased = null
         pendingSnapshotRunnables.values.forEach { mainHandler.removeCallbacks(it) }
         pendingSnapshotRunnables.clear()
         mainHandler.removeCallbacksAndMessages(null)
@@ -1169,6 +1368,7 @@ class TerraWebViewPool(
             entry.webView.destroy()
         }
         entries.clear()
+        historyFrames.evictAll()
         ioExecutor.shutdown()
     }
 

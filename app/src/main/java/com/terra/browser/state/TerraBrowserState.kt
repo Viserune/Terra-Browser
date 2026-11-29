@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -37,12 +38,18 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 
+internal data class StartPagePosition(val index: Int, val offset: Int)
+
+data class ClosedTab(val tab: BrowserTab, val indexInGroup: Int)
+
 @Stable
 class TerraBrowserState(
     private val prefs: SharedPreferences? = null,
 ) {
     val tabGroups = mutableStateListOf<TabGroup>()
     val tabs = mutableStateListOf<BrowserTab>()
+    val recentlyClosedTabs = mutableStateListOf<ClosedTab>()
+    internal var onTabReleased: ((tabId: String, keepNavigation: Boolean) -> Unit)? = null
     val favorites = mutableStateListOf<FavoriteItem>()
     val bookmarks = mutableStateListOf<BookmarkItem>()
     val readingList = mutableStateListOf<ReadingListItem>()
@@ -52,9 +59,13 @@ class TerraBrowserState(
     val customSearchEngines = mutableStateListOf<SearchEngine>()
 
     val activeTabIdByGroup = mutableStateMapOf<String, String>()
+    internal val startPagePositions = mutableStateMapOf<String, StartPagePosition>()
     val thumbnails = mutableStateMapOf<String, ImageBitmap>()
     val favicons = mutableStateMapOf<String, ImageBitmap>()
     val blockedDomainCounts = mutableStateMapOf<String, Int>()
+    private val siteZooms = mutableMapOf<String, Int>()
+    private val privateSiteZooms = mutableMapOf<String, Int>()
+    var pageZoomControlTabId by mutableStateOf<String?>(null)
 
     var activeGroupId by mutableStateOf("main")
     var searchEngine by mutableStateOf(SearchEngine.BING)
@@ -119,6 +130,8 @@ class TerraBrowserState(
     private val persistExecutor = if (prefs != null) Executors.newSingleThreadExecutor() else null
     private val persistHandler = if (prefs != null) runCatching { Handler(Looper.getMainLooper()) }.getOrNull() else null
     private val pendingPersistRunnable = Runnable { serializeAndApplyAsync() }
+    private val writeLock = Any()
+    private var writeGeneration = 0L
 
     private fun buildStateJsonObject(): JSONObject {
         val snapshotGroups = tabGroups.toList()
@@ -148,6 +161,7 @@ class TerraBrowserState(
         root.put("openLinkMode", openLinkMode.name)
         root.put("autoCloseTabsMode", autoCloseTabsMode.name)
         root.put("showTabletTabBar", showTabletTabBar)
+        root.put("sitePageZooms", JSONObject(siteZooms.toMap()))
 
         val activeMapJson = JSONObject()
         snapshotActiveMap.forEach { (k, v) -> activeMapJson.put(k, v) }
@@ -169,22 +183,10 @@ class TerraBrowserState(
             }
         })
 
-        root.put("tabs", JSONArray().apply {
-            snapshotTabs.forEach { t ->
-                put(JSONObject().apply {
-                    put("id", t.id)
-                    put("groupId", t.groupId)
-                    put("url", t.url)
-                    put("title", t.title)
-                    put("host", t.host)
-                    put("accentColorArgb", t.accentColorArgb)
-                    put("isPinned", t.isPinned)
-                    put("requestDesktopSite", t.requestDesktopSite)
-                    put("adaptiveDarkMode", t.adaptiveDarkMode.name)
-                    put("contentBlockerEnabled", t.contentBlockerEnabled)
-                    put("pageZoom", t.pageZoom)
-                    put("blockedTrackers", t.blockedTrackers)
-                })
+        root.put("tabs", JSONArray().apply { snapshotTabs.forEach { put(it.toJson()) } })
+        root.put("recentlyClosedTabs", JSONArray().apply {
+            recentlyClosedTabs.forEach { closed ->
+                put(closed.tab.toJson().put("indexInGroup", closed.indexInGroup))
             }
         })
 
@@ -263,10 +265,14 @@ class TerraBrowserState(
         val targetPrefs = prefs ?: return
         val exec = persistExecutor ?: return
         val root = runCatching { buildStateJsonObject() }.getOrNull() ?: return
+        val generation = synchronized(writeLock) { ++writeGeneration }
         runCatching {
             exec.execute {
                 runCatching {
-                    targetPrefs.edit().putString(PREF_KEY, root.toString()).apply()
+                    val json = root.toString()
+                    synchronized(writeLock) {
+                        if (generation == writeGeneration) targetPrefs.edit().putString(PREF_KEY, json).apply()
+                    }
                 }
             }
         }
@@ -319,7 +325,7 @@ class TerraBrowserState(
 
     fun groupTitle(group: TabGroup): String {
         val count = tabs.count { it.groupId == group.id }
-        return if (group.isDefault) "${count}个标签页" else group.name
+        return if (group.isDefault) "$count 个标签页" else group.name
     }
 
     fun selectGroup(groupId: String) {
@@ -359,6 +365,7 @@ class TerraBrowserState(
             title = title ?: if (normalized.isBlank()) "起始页" else host.ifBlank { normalized },
             host = host,
             accentColorArgb = BrowserUrlUtils.accentColorForUrl(normalized),
+            pageZoom = pageZoomFor(normalized, groupId),
         )
         if (insertAfterActive) {
             val activeId = activeTabIdByGroup[groupId]
@@ -377,56 +384,91 @@ class TerraBrowserState(
         return newTab
     }
 
+    private fun removeGroupTabs(groupId: String, removed: List<BrowserTab>, keepRecent: Boolean = true) {
+        if (removed.isEmpty()) return
+        val ids = removed.mapTo(HashSet()) { it.id }
+        if (activeReaderTabId in ids) closeReader()
+        val canRestore = keepRecent && tabGroups.any { it.id == groupId && !it.isPrivate }
+        val groupTabs = tabs.filter { it.groupId == groupId }
+        groupTabs.forEachIndexed { index, tab ->
+            if (tab.id in ids) {
+                val keepNavigation = canRestore && !tab.isStartPage
+                if (keepNavigation) recentlyClosedTabs.add(0, ClosedTab(tab, index))
+                onTabReleased?.invoke(tab.id, keepNavigation)
+                startPagePositions.remove(tab.id)
+                thumbnails.remove(tab.id)
+                favicons.remove(tab.id)
+            }
+        }
+        tabs.removeAll { it.id in ids }
+        if (zoomsForGroup(groupId) === privateSiteZooms &&
+            tabs.none { !it.isStartPage && zoomsForGroup(it.groupId) === privateSiteZooms }) privateSiteZooms.clear()
+        while (recentlyClosedTabs.size > MAX_CLOSED_TABS) {
+            onTabReleased?.invoke(recentlyClosedTabs.removeAt(recentlyClosedTabs.lastIndex).tab.id, false)
+        }
+    }
+
     fun closeTab(tabId: String) {
-        if (activeReaderTabId == tabId) closeReader()
-        val idx = tabs.indexOfFirst { it.id == tabId }
-        if (idx < 0) return
-        val closing = tabs[idx]
-        val gId = closing.groupId
-        val wasActive = activeTabIdByGroup[gId] == tabId
-        val groupListBefore = tabs.filter { it.groupId == gId }
-        val posInGroup = groupListBefore.indexOfFirst { it.id == tabId }
-
-        tabs.removeAt(idx)
-        thumbnails.remove(tabId)
-        favicons.remove(tabId)
-
-        val remaining = tabs.filter { it.groupId == gId }
-        if (remaining.isEmpty()) {
-            val fresh = createTab(groupId = gId, url = "", select = true)
-            activeTabIdByGroup[gId] = fresh.id
-        } else if (wasActive) {
-            val fallbackIndex = (posInGroup - 1).coerceIn(0, remaining.lastIndex.coerceAtLeast(0))
-            activeTabIdByGroup[gId] = remaining[fallbackIndex].id
+        val closing = tabs.firstOrNull { it.id == tabId } ?: return
+        val groupId = closing.groupId
+        val groupTabs = tabs.filter { it.groupId == groupId }
+        val index = groupTabs.indexOf(closing)
+        removeGroupTabs(groupId, listOf(closing))
+        if (groupTabs.size == 1) {
+            val fresh = createTab(groupId = groupId, select = groupId == activeGroupId)
+            activeTabIdByGroup[groupId] = fresh.id
+        } else if (activeTabIdByGroup[groupId] == tabId) {
+            activeTabIdByGroup[groupId] = groupTabs[if (index > 0) index - 1 else 1].id
         }
         persist()
     }
 
     fun closeAllTabsInGroup(groupId: String = activeGroup.id) {
-        val ids = tabs.filter { it.groupId == groupId }.map { it.id }
-        if (activeReaderTabId in ids) closeReader()
-        tabs.removeAll { it.groupId == groupId }
-        ids.forEach {
-            thumbnails.remove(it)
-            favicons.remove(it)
-        }
-        val fresh = createTab(groupId = groupId, url = "", select = true)
+        removeGroupTabs(groupId, tabs.filter { it.groupId == groupId })
+        val fresh = createTab(groupId = groupId, select = groupId == activeGroupId)
         activeTabIdByGroup[groupId] = fresh.id
         persist()
     }
 
     fun closeOtherTabsInGroup(keepTabId: String) {
         val keeper = tabs.firstOrNull { it.id == keepTabId } ?: return
-        val gId = keeper.groupId
-        val toRemove = tabs.filter { it.groupId == gId && it.id != keepTabId }.map { it.id }
-        if (activeReaderTabId in toRemove) closeReader()
-        tabs.removeAll { it.groupId == gId && it.id != keepTabId }
-        toRemove.forEach {
-            thumbnails.remove(it)
-            favicons.remove(it)
-        }
-        activeTabIdByGroup[gId] = keepTabId
+        removeGroupTabs(keeper.groupId, tabs.filter { it.groupId == keeper.groupId && it.id != keepTabId })
+        activeTabIdByGroup[keeper.groupId] = keepTabId
         persist()
+    }
+
+    fun reopenClosedTab(tabId: String): BrowserTab? {
+        if (activeGroup.isPrivate) return null
+        val closed = recentlyClosedTabs.firstOrNull { it.tab.id == tabId } ?: return null
+        val groupId = closed.tab.groupId
+        if (tabGroups.none { it.id == groupId && !it.isPrivate }) return null
+        recentlyClosedTabs.remove(closed)
+        val groupTabs = tabs.filter { it.groupId == groupId }
+        val soleTab = groupTabs.singleOrNull()
+        val insertAt = when {
+            soleTab != null && soleTab.isStartPage && !soleTab.isPinned -> {
+                val index = tabs.indexOf(soleTab)
+                removeGroupTabs(groupId, listOf(soleTab), keepRecent = false)
+                index
+            }
+            closed.indexInGroup in groupTabs.indices -> tabs.indexOf(groupTabs[closed.indexInGroup])
+            groupTabs.isNotEmpty() -> tabs.indexOf(groupTabs.last()) + 1
+            else -> tabs.size
+        }
+        val tab = closed.tab.copy(pageZoom = pageZoomFor(closed.tab.url, groupId),
+            isLoading = false, progress = 0f, canGoBack = false, canGoForward = false)
+        tabs.add(insertAt, tab)
+        selectTab(tab.id)
+        isOverviewSearchActive = false
+        overviewSearchQuery = ""
+        isOverviewOpen = false
+        return tab
+    }
+
+    private fun forgetClosedTabs(groupId: String? = null) {
+        val forgotten = recentlyClosedTabs.filter { groupId == null || it.tab.groupId == groupId }
+        recentlyClosedTabs.removeAll(forgotten.toSet())
+        forgotten.forEach { onTabReleased?.invoke(it.tab.id, false) }
     }
 
     fun renameTabGroup(groupId: String, newName: String) {
@@ -476,7 +518,7 @@ class TerraBrowserState(
      * Swiping past the last tab (`delta > 0` at end) spawns a fresh Start Page tab like iOS Safari.
      */
     fun switchAdjacentTab(delta: Int): BrowserTab {
-        val groupTabs = tabsInGroup(activeGroup.id)
+        val groupTabs = swipeTabs
         if (groupTabs.isEmpty()) return createTab(groupId = activeGroup.id, url = "", select = true)
         val currentIdx = groupTabs.indexOfFirst { it.id == activeTab.id }.coerceAtLeast(0)
         val targetIdx = currentIdx + delta
@@ -497,21 +539,12 @@ class TerraBrowserState(
         }
     }
 
+    private val swipeTabs by derivedStateOf { tabsInGroup(activeGroup.id) }
+
     fun peekAdjacentTab(delta: Int): BrowserTab? {
-        val groupTabs = tabsInGroup(activeGroup.id)
-        if (groupTabs.isEmpty()) return null
-        val currentIdx = groupTabs.indexOfFirst { it.id == activeTab.id }.coerceAtLeast(0)
-        val targetIdx = currentIdx + delta
-        return when {
-            targetIdx in groupTabs.indices -> groupTabs[targetIdx]
-            targetIdx > groupTabs.lastIndex && !activeTab.isStartPage -> BrowserTab(
-                id = "preview_new_tab",
-                groupId = activeGroup.id,
-                url = "",
-                title = "起始页",
-            )
-            else -> null
-        }
+        val groupTabs = swipeTabs
+        val currentIdx = groupTabs.indexOfFirst { it.id == activeTab.id }
+        return if (currentIdx >= 0) groupTabs.getOrNull(currentIdx + delta) else null
     }
 
     fun navigateActiveTab(rawInput: String) {
@@ -566,9 +599,38 @@ class TerraBrowserState(
 
     fun updateTab(tabId: String, transform: (BrowserTab) -> BrowserTab) {
         val idx = tabs.indexOfFirst { it.id == tabId }
-        if (idx >= 0) {
-            tabs[idx] = transform(tabs[idx])
+        if (idx < 0) return
+        val old = tabs[idx]
+        val next = transform(old)
+        if (old.url != next.url || old.groupId != next.groupId) {
+            tabs[idx] = next.copy(pageZoom = pageZoomFor(next.url, next.groupId))
+        } else if (next.pageZoom != old.pageZoom) {
+            val percent = next.pageZoom.coerceIn(50, 300)
+            tabs[idx] = next.copy(pageZoom = percent)
+            val host = BrowserUrlUtils.websiteHost(next.url) ?: return
+            val zooms = zoomsForGroup(next.groupId)
+            if (percent == 100) zooms.remove(host) else zooms[host] = percent
+            for (i in tabs.indices) {
+                val tab = tabs[i]
+                if (i != idx && tab.pageZoom != percent && zoomsForGroup(tab.groupId) === zooms &&
+                    BrowserUrlUtils.websiteHost(tab.url) == host) {
+                    tabs[i] = tab.copy(pageZoom = percent)
+                }
+            }
+        } else {
+            tabs[idx] = next
         }
+    }
+
+    private fun zoomsForGroup(groupId: String) =
+        if (tabGroups.any { it.id == groupId && it.isPrivate }) privateSiteZooms else siteZooms
+
+    internal fun pageZoomFor(url: String, groupId: String): Int =
+        BrowserUrlUtils.websiteHost(url)?.let { zoomsForGroup(groupId)[it] } ?: 100
+
+    fun changePageZoom(tabId: String, percent: Int) {
+        updateTab(tabId) { it.copy(pageZoom = percent) }
+        persist()
     }
 
     fun incrementBlockedTracker(tabId: String, host: String = "") {
@@ -581,7 +643,17 @@ class TerraBrowserState(
     }
 
     fun togglePinTab(tabId: String) {
-        updateTab(tabId) { it.copy(isPinned = !it.isPinned) }
+        val index = tabs.indexOfFirst { it.id == tabId }
+        if (index < 0) return
+        val tab = tabs[index]
+        val updated = tab.copy(isPinned = !tab.isPinned)
+        val lastPin = if (updated.isPinned) tabs.indexOfLast { it.groupId == tab.groupId && it.isPinned } else -1
+        if (lastPin > index) {
+            tabs.removeAt(index)
+            tabs.add(lastPin, updated)
+        } else {
+            tabs[index] = updated
+        }
         persist()
     }
 
@@ -591,7 +663,7 @@ class TerraBrowserState(
         if (idx < 0) return
         val oldGroupId = tabs[idx].groupId
         if (oldGroupId == targetGroupId) return
-        tabs[idx] = tabs[idx].copy(groupId = targetGroupId, isPinned = false)
+        updateTab(tabId) { it.copy(groupId = targetGroupId, isPinned = false) }
         activeTabIdByGroup[targetGroupId] = tabId
         ensureGroupActiveTabs()
         persist()
@@ -649,12 +721,8 @@ class TerraBrowserState(
     fun deleteTabGroup(groupId: String) {
         val target = tabGroups.firstOrNull { it.id == groupId } ?: return
         if (target.isDefault || target.isPrivate) return
-        val removedTabIds = tabs.filter { it.groupId == groupId }.map { it.id }
-        tabs.removeAll { it.groupId == groupId }
-        removedTabIds.forEach {
-            thumbnails.remove(it)
-            favicons.remove(it)
-        }
+        forgetClosedTabs(groupId)
+        removeGroupTabs(groupId, tabs.filter { it.groupId == groupId }, keepRecent = false)
         tabGroups.removeAll { it.id == groupId }
         activeTabIdByGroup.remove(groupId)
         if (activeGroupId == groupId) {
@@ -767,6 +835,7 @@ class TerraBrowserState(
     }
 
     fun clearHistory() {
+        forgetClosedTabs()
         history.clear()
         persist()
     }
@@ -777,6 +846,7 @@ class TerraBrowserState(
     }
 
     fun clearAllBrowsingData() {
+        forgetClosedTabs()
         history.clear()
         recentSearches.clear()
         blockedDomainCounts.clear()
@@ -936,7 +1006,10 @@ class TerraBrowserState(
         persistHandler?.removeCallbacks(pendingPersistRunnable)
         runCatching {
             val json = buildStateJsonObject().toString()
-            targetPrefs.edit().putString(PREF_KEY, json).apply()
+            synchronized(writeLock) {
+                writeGeneration++
+                targetPrefs.edit().putString(PREF_KEY, json).apply()
+            }
         }
     }
 
@@ -1031,23 +1104,18 @@ class TerraBrowserState(
                     tabs.clear()
                     for (i in 0 until arr.length()) {
                         val o = arr.getJSONObject(i)
-                        tabs.add(
-                            BrowserTab(
-                                id = o.getString("id"),
-                                groupId = o.getString("groupId"),
-                                url = o.optString("url", ""),
-                                title = o.optString("title", "起始页"),
-                                host = o.optString("host", ""),
-                                accentColorArgb = o.optLong("accentColorArgb", 0xFF0A84FF),
-                                isPinned = o.optBoolean("isPinned", false),
-                                requestDesktopSite = o.optBoolean("requestDesktopSite", false),
-                                adaptiveDarkMode = SiteDarkMode.entries.firstOrNull { it.name == o.optString("adaptiveDarkMode") } ?: SiteDarkMode.AUTO,
-                                contentBlockerEnabled = o.optBoolean("contentBlockerEnabled", true),
-                                pageZoom = o.optInt("pageZoom", 100),
-                                blockedTrackers = o.optInt("blockedTrackers", 0),
-                            ),
-                        )
+                        tabs.add(o.toBrowserTab())
                     }
+                }
+            }
+
+            root.optJSONArray("recentlyClosedTabs")?.let { arr ->
+                for (i in 0 until minOf(arr.length(), MAX_CLOSED_TABS)) {
+                    val entry = arr.optJSONObject(i) ?: continue
+                    val tab = runCatching { entry.toBrowserTab() }.getOrNull() ?: continue
+                    if (!tab.isStartPage && tabGroups.any { it.id == tab.groupId && !it.isPrivate } &&
+                        tabs.none { it.id == tab.id } && recentlyClosedTabs.none { it.tab.id == tab.id }
+                    ) recentlyClosedTabs.add(ClosedTab(tab, entry.optInt("indexInGroup", 0).coerceAtLeast(0)))
                 }
             }
 
@@ -1056,6 +1124,26 @@ class TerraBrowserState(
                 mapObj.keys().forEach { k ->
                     activeTabIdByGroup[k] = mapObj.getString(k)
                 }
+            }
+
+            val savedZooms = root.optJSONObject("sitePageZooms")
+            if (savedZooms != null) {
+                savedZooms.keys().forEach { host ->
+                    val percent = savedZooms.optInt(host, 100)
+                    if (percent in 50..300 && percent != 100) siteZooms[host] = percent
+                }
+            } else {
+                // Older releases kept a percentage on each tab. Prefer the most recent explicit choice.
+                (recentlyClosedTabs.map { it.tab } + tabs).sortedBy { it.lastActiveAt }.forEach { tab ->
+                    val host = BrowserUrlUtils.websiteHost(tab.url)
+                    if (host != null && tab.pageZoom in 50..300 && tab.pageZoom != 100) {
+                        zoomsForGroup(tab.groupId)[host] = tab.pageZoom
+                    }
+                }
+            }
+            for (i in tabs.indices) {
+                val tab = tabs[i]
+                tabs[i] = tab.copy(pageZoom = pageZoomFor(tab.url, tab.groupId))
             }
 
             root.optJSONArray("favorites")?.let { arr ->
@@ -1163,7 +1251,41 @@ class TerraBrowserState(
     }
 
     companion object {
+        private const val MAX_CLOSED_TABS = 24
         private const val LEGACY_PREF_KEY = "terra_browser_state_v1"
         private const val PREF_KEY = "terra_browser_state_v2"
     }
 }
+
+private fun BrowserTab.toJson() = JSONObject().apply {
+    put("id", id)
+    put("groupId", groupId)
+    put("url", url)
+    put("title", title)
+    put("host", host)
+    put("accentColorArgb", accentColorArgb)
+    put("isPinned", isPinned)
+    put("requestDesktopSite", requestDesktopSite)
+    put("adaptiveDarkMode", adaptiveDarkMode.name)
+    put("contentBlockerEnabled", contentBlockerEnabled)
+    put("blockedTrackers", blockedTrackers)
+    put("createdAt", createdAt)
+    put("lastActiveAt", lastActiveAt)
+}
+
+private fun JSONObject.toBrowserTab() = BrowserTab(
+    id = getString("id"),
+    groupId = getString("groupId"),
+    url = optString("url", ""),
+    title = optString("title", "起始页"),
+    host = optString("host", ""),
+    accentColorArgb = optLong("accentColorArgb", 0xFF0A84FF),
+    isPinned = optBoolean("isPinned", false),
+    requestDesktopSite = optBoolean("requestDesktopSite", false),
+    adaptiveDarkMode = SiteDarkMode.entries.firstOrNull { it.name == optString("adaptiveDarkMode") } ?: SiteDarkMode.AUTO,
+    contentBlockerEnabled = optBoolean("contentBlockerEnabled", true),
+    pageZoom = optInt("pageZoom", 100),
+    blockedTrackers = optInt("blockedTrackers", 0),
+    createdAt = optLong("createdAt", System.currentTimeMillis()),
+    lastActiveAt = optLong("lastActiveAt", System.currentTimeMillis()),
+)
