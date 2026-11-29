@@ -99,6 +99,7 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorProducer
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
@@ -111,6 +112,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
@@ -120,7 +122,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -129,6 +133,8 @@ import androidx.compose.ui.zIndex
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
+import com.kyant.backdrop.effects.lens
+import com.kyant.backdrop.effects.vibrancy
 import com.terra.browser.model.BrowserLayoutProfile
 import com.terra.browser.model.BrowserTab
 import com.terra.browser.model.FavoriteItem
@@ -137,7 +143,6 @@ import com.terra.browser.model.TabSortMode
 import com.terra.browser.state.TerraBrowserState
 import com.terra.browser.webview.TerraWebViewPool
 import io.liquidkit.LiquidKitAnchoredMenuHost
-import io.liquidkit.LiquidKitBottomTabs
 import io.liquidkit.LiquidKitContextMenuHost
 import io.liquidkit.LiquidKitGlassSurface
 import io.liquidkit.LiquidKitHaptic
@@ -164,6 +169,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.roundToInt
 
 private val OverviewAccentBlue = Color(0xFF0A84FF)
@@ -2347,7 +2354,6 @@ private fun DynamicBottomGroupBar(
                 .coerceIn(0f, (count - 1).toFloat())
         }
     }
-    val useScrollable = count >= 3
 
     val activeGroup by remember(groups) {
         derivedStateOf { groups.getOrNull(pagerState.currentPage) ?: state.activeGroup }
@@ -2493,6 +2499,9 @@ private fun DynamicBottomGroupBar(
 
         val latestPagerState by rememberUpdatedState(pagerState)
 
+        val restingInnerWidthPx = (restingPillWidthPx - with(density) { 8.dp.toPx() }).coerceAtLeast(1f)
+        val groupTitles = groups.map { state.groupTitle(it) }
+
         LiquidKitAnchoredMenuHost(
             state = groupPillMenuState,
             items = groupPillMenuItems,
@@ -2511,17 +2520,35 @@ private fun DynamicBottomGroupBar(
             },
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                LiquidKitBottomTabs(
-                    tabsCount = count,
-                    selectedTabIndex = { latestPagerState.currentPage.coerceInSafe(0, count - 1) },
-                    onTabSelected = { target ->
-                        val dest = target.coerceInSafe(0, count - 1)
+                ClampedGroupPillBar(
+                    groupTitles = groupTitles,
+                    restingInnerWidthPx = restingInnerWidthPx,
+                    pagerWidthPx = pagerWidthPx,
+                    latestPagerState = latestPagerState,
+                    selectedPositionProvider = selectedPositionProvider,
+                    backdrop = backdrop,
+                    ink = ink,
+                    unselectedTabInk = unselectedTabInk,
+                    isDarkTheme = isDarkTheme,
+                    isTabInteracting = isTabInteracting,
+                    onInteractingChange = { active ->
+                        isTabInteracting = active
+                        if (active) {
+                            pillScrollJob?.cancel()
+                            onScrubbingChange(true)
+                        } else if (pillScrollJob?.isActive != true) {
+                            onScrubbingChange(false)
+                        }
+                    },
+                    onScrubbingChange = onScrubbingChange,
+                    onAnimateToPage = { dest ->
+                        val target = dest.coerceInSafe(0, count - 1)
                         pillScrollJob?.cancel()
                         lateinit var job: Job
                         job = scope.launch {
                             try {
                                 latestPagerState.animateScrollToPage(
-                                    page = dest,
+                                    page = target,
                                     animationSpec = pagerSnapSpring,
                                 )
                             } finally {
@@ -2532,78 +2559,20 @@ private fun DynamicBottomGroupBar(
                         }
                         pillScrollJob = job
                     },
-                    backdrop = backdrop,
-                    height = 48.dp,
-                    tint = ink,
-                    selectedPosition = selectedPositionProvider,
-                    scrollable = useScrollable,
-                    onScrubPosition = { pos ->
-                        val pageSpanPx = (latestPagerState.layoutInfo.pageSize + latestPagerState.layoutInfo.pageSpacing)
-                            .toFloat()
-                            .coerceAtLeast(pagerWidthPx)
-                        val currentPos = latestPagerState.currentPage + latestPagerState.currentPageOffsetFraction
-                        val deltaPages = pos - currentPos
-                        val isReleaseSnap = (pos == pos.roundToInt().toFloat()) && abs(deltaPages) > 0.08f
-                        if (!isReleaseSnap && abs(deltaPages) > 0.0005f) {
-                            latestPagerState.dispatchRawDelta(deltaPages * pageSpanPx)
-                        }
-                    },
-                    onInteractingChange = { active ->
-                        isTabInteracting = active
-                        if (active) {
-                            pillScrollJob?.cancel()
-                            onScrubbingChange(true)
-                        } else if (pillScrollJob?.isActive != true) {
-                            onScrubbingChange(false)
-                        }
-                    },
-                    onSelectedTabClick = { _ ->
-                        if (!latestPagerState.isScrollInProgress && groupPillMenuItems.isNotEmpty()) {
+                    onOpenMenu = {
+                        if (groupPillMenuItems.isNotEmpty()) {
                             triggerHaptic(LiquidKitHaptic.SelectionTick)
                             groupPillMenuState.show()
                         }
                     },
-                    onTabLongPress = { _ ->
-                        if (groupPillMenuItems.isNotEmpty()) {
-                            groupPillMenuState.show()
-                        }
-                    },
+                    onHoverTick = { triggerHaptic(LiquidKitHaptic.SelectionTick) },
                     modifier = Modifier
                         .fillMaxSize()
                         .liquidKitMenuSource(groupPillMenuState, cornerRadius = 24.dp),
-                ) {
-                    groups.forEach { grp ->
-                        val itemModifier = if (useScrollable) {
-                            Modifier
-                                .defaultMinSize(minWidth = 64.dp)
-                                .widthIn(max = 148.dp)
-                                .padding(horizontal = 12.dp)
-                        } else {
-                            Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .padding(horizontal = 8.dp)
-                        }
-                        Box(
-                            modifier = itemModifier,
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            BasicText(
-                                text = state.groupTitle(grp),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = TextStyle(
-                                    color = unselectedTabInk,
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                ),
-                            )
-                        }
-                    }
-                }
+                )
 
                 // Off-hit-area anchor trigger so MenuTrigger registers bounds for show()
-                // without intercepting touches aimed at LiquidKitBottomTabs.
+                // without intercepting touches aimed at ClampedGroupPillBar.
                 if (groupPillMenuItems.isNotEmpty() || groupPillMenuState.expanded) {
                     Spacer(
                         modifier = Modifier
@@ -2705,6 +2674,581 @@ private fun OverviewSearchBar(
         ) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 TerraSymbolIcon(symbol = LiquidKitSymbol.Close, tint = ink, modifier = Modifier.size(17.dp))
+            }
+        }
+    }
+}
+
+internal data class GroupPillLayout(
+    val slotLefts: FloatArray,
+    val slotWidths: FloatArray,
+    val totalContentWidth: Float,
+    val maxScroll: Float,
+    val compactSlotLefts: FloatArray = slotLefts,
+    val compactSlotWidths: FloatArray = slotWidths,
+    val compactTotalContentWidth: Float = totalContentWidth,
+    val compactMaxScroll: Float = maxScroll,
+) {
+    fun indexAt(worldX: Float): Int = indexInSlots(slotLefts, slotWidths, worldX)
+
+    fun activeSlotWidthAt(position: Float): Float = activeWidthInSlots(slotWidths, position)
+}
+
+private fun indexInSlots(slotLefts: FloatArray, slotWidths: FloatArray, worldX: Float): Int {
+    if (slotWidths.isEmpty()) return 0
+    for (i in slotWidths.indices) {
+        if (worldX < slotLefts[i] + slotWidths[i]) return i
+    }
+    return slotWidths.lastIndex
+}
+
+private fun activeWidthInSlots(slotWidths: FloatArray, position: Float): Float {
+    if (slotWidths.isEmpty()) return 1f
+    val clamped = position.coerceIn(0f, slotWidths.lastIndex.toFloat())
+    val lo = floor(clamped).toInt().coerceIn(0, slotWidths.lastIndex)
+    val hi = ceil(clamped).toInt().coerceIn(0, slotWidths.lastIndex)
+    return lerp(slotWidths[lo], slotWidths[hi], clamped - lo).coerceAtLeast(1f)
+}
+
+internal data class GroupPillSample(
+    val scrollX: Float,
+    val lensLeft: Float,
+    val lensWidth: Float,
+    val leftFadeFraction: Float,
+    val rightFadeFraction: Float,
+    val slotLefts: FloatArray,
+    val slotWidths: FloatArray,
+) {
+    fun indexAt(worldX: Float): Int = indexInSlots(slotLefts, slotWidths, worldX)
+
+    fun activeSlotWidthAt(position: Float): Float = activeWidthInSlots(slotWidths, position)
+}
+
+internal fun computeGroupPillLayout(
+    naturalWidthsPx: FloatArray,
+    restingInnerWidthPx: Float,
+    currentInnerWidthPx: Float,
+    minCustomSlotWidthPx: Float,
+): GroupPillLayout {
+    val count = naturalWidthsPx.size
+    if (count == 0) {
+        return GroupPillLayout(FloatArray(0), FloatArray(0), 0f, 0f)
+    }
+    val restingW = restingInnerWidthPx.coerceAtLeast(1f)
+    val currentW = currentInnerWidthPx.coerceAtLeast(1f)
+    val widths = FloatArray(count)
+    val lefts = FloatArray(count)
+
+    when (count) {
+        1 -> {
+            widths[0] = currentW
+            lefts[0] = 0f
+            return GroupPillLayout(lefts, widths, currentW, 0f)
+        }
+        2 -> {
+            val w0 = naturalWidthsPx[0].coerceAtLeast(1f)
+            val w1 = naturalWidthsPx[1].coerceAtLeast(1f)
+            val r0 = (w0 / (w0 + w1)).coerceIn(0.42f, 0.58f)
+            widths[0] = currentW * r0
+            widths[1] = currentW - widths[0]
+            lefts[0] = 0f
+            lefts[1] = widths[0]
+            return GroupPillLayout(lefts, widths, currentW, 0f)
+        }
+        else -> {
+            // 3+ groups compact slot sizing for pos >= 2 (3-column mode)
+            val compactWidths = FloatArray(count)
+            val compactLefts = FloatArray(count)
+            if (count == 3) {
+                val minW3 = currentW * 0.25f
+                val maxW3 = currentW * 0.40f
+                var rawSum = 0f
+                for (i in 0 until 3) {
+                    val w = naturalWidthsPx[i].coerceIn(minW3, maxW3)
+                    compactWidths[i] = w
+                    rawSum += w
+                }
+                val norm = currentW / rawSum.coerceAtLeast(1f)
+                for (i in 0 until 3) {
+                    compactWidths[i] *= norm
+                }
+            } else {
+                val minCompactW = maxOf(minCustomSlotWidthPx, restingW * 0.27f)
+                val maxCompactW = maxOf(minCompactW, restingW * 0.39f)
+                var rawSum = 0f
+                for (i in 0 until count) {
+                    val w = naturalWidthsPx[i].coerceIn(minCompactW, maxCompactW)
+                    compactWidths[i] = w
+                    rawSum += w
+                }
+                if (rawSum < currentW) {
+                    val scale = currentW / rawSum.coerceAtLeast(1f)
+                    for (i in 0 until count) {
+                        compactWidths[i] *= scale
+                    }
+                }
+            }
+            var compactCursor = 0f
+            for (i in 0 until count) {
+                compactLefts[i] = compactCursor
+                compactCursor += compactWidths[i]
+            }
+            val compactTotalW = compactCursor
+            val compactMaxScroll = (compactTotalW - currentW).coerceAtLeast(0f)
+
+            // Primary 2-column sizing for pos <= 1: index 0 & 1 occupy 100% of resting pill width.
+            val w0 = naturalWidthsPx[0].coerceAtLeast(1f)
+            val w1 = naturalWidthsPx[1].coerceAtLeast(1f)
+            val r0 = (w0 / (w0 + w1)).coerceIn(0.42f, 0.56f)
+            widths[0] = restingW * r0
+            widths[1] = restingW - widths[0]
+            for (i in 2 until count) {
+                widths[i] = compactWidths[i]
+            }
+
+            var totalW = widths.sum()
+            if (totalW < currentW) {
+                val expandScale = currentW / totalW.coerceAtLeast(1f)
+                for (i in 0 until count) {
+                    widths[i] *= expandScale
+                }
+                totalW = widths.sum()
+            }
+
+            var cursor = 0f
+            for (i in 0 until count) {
+                lefts[i] = cursor
+                cursor += widths[i]
+            }
+            val maxScroll = (totalW - currentW).coerceAtLeast(0f)
+            return GroupPillLayout(
+                slotLefts = lefts,
+                slotWidths = widths,
+                totalContentWidth = totalW,
+                maxScroll = maxScroll,
+                compactSlotLefts = compactLefts,
+                compactSlotWidths = compactWidths,
+                compactTotalContentWidth = compactTotalW,
+                compactMaxScroll = compactMaxScroll,
+            )
+        }
+    }
+}
+
+internal fun sampleGroupPillPosition(
+    layout: GroupPillLayout,
+    position: Float,
+    currentInnerWidthPx: Float,
+    fadeRampPx: Float,
+): GroupPillSample {
+    val count = layout.slotWidths.size
+    if (count == 0) {
+        return GroupPillSample(0f, 0f, 0f, 0f, 0f, FloatArray(0), FloatArray(0))
+    }
+    val viewW = currentInnerWidthPx.coerceAtLeast(1f)
+    val clamped = position.coerceIn(0f, (count - 1).toFloat())
+    val t3col = if (count >= 3) (clamped - 1f).coerceIn(0f, 1f) else 0f
+
+    val blendedWidths = FloatArray(count)
+    val blendedLefts = FloatArray(count)
+    var cursor = 0f
+    for (i in 0 until count) {
+        val w = lerp(layout.slotWidths[i], layout.compactSlotWidths[i], t3col).coerceAtLeast(1f)
+        blendedWidths[i] = w
+        blendedLefts[i] = cursor
+        cursor += w
+    }
+    val totalW = cursor
+    val curMaxScroll = (totalW - viewW).coerceAtLeast(0f)
+
+    val lo = floor(clamped).toInt().coerceIn(0, count - 1)
+    val hi = ceil(clamped).toInt().coerceIn(0, count - 1)
+    val t = clamped - lo
+
+    val centerLo = blendedLefts[lo] + blendedWidths[lo] * 0.5f
+    val centerHi = blendedLefts[hi] + blendedWidths[hi] * 0.5f
+    val activeCenter = lerp(centerLo, centerHi, t)
+    val activeWidth = lerp(blendedWidths[lo], blendedWidths[hi], t)
+        .coerceIn(1f, viewW)
+
+    fun targetScrollForSlot(index: Int): Float = when {
+        index <= 1 -> 0f
+        else -> {
+            val c = blendedLefts[index] + blendedWidths[index] * 0.5f
+            (c - viewW * 0.5f).coerceIn(0f, curMaxScroll)
+        }
+    }
+
+    val scrollX = lerp(targetScrollForSlot(lo), targetScrollForSlot(hi), t)
+        .coerceIn(0f, curMaxScroll)
+    val lensCenter = activeCenter - scrollX
+    val lensLeft = (lensCenter - activeWidth * 0.5f).coerceIn(0f, (viewW - activeWidth).coerceAtLeast(0f))
+
+    val ramp = fadeRampPx.coerceAtLeast(1f)
+    val leftFade = if (curMaxScroll > 2f) (scrollX / ramp).coerceIn(0f, 1f) else 0f
+    val rightFade = if (curMaxScroll > 2f && scrollX > 2f) {
+        ((curMaxScroll - scrollX) / ramp).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+
+    return GroupPillSample(
+        scrollX = scrollX,
+        lensLeft = lensLeft,
+        lensWidth = activeWidth,
+        leftFadeFraction = leftFade,
+        rightFadeFraction = rightFade,
+        slotLefts = blendedLefts,
+        slotWidths = blendedWidths,
+    )
+}
+
+@Composable
+private fun ClampedGroupPillBar(
+    groupTitles: List<String>,
+    restingInnerWidthPx: Float,
+    pagerWidthPx: Float,
+    latestPagerState: androidx.compose.foundation.pager.PagerState,
+    selectedPositionProvider: () -> Float,
+    backdrop: Backdrop,
+    ink: Color,
+    unselectedTabInk: Color,
+    isDarkTheme: Boolean,
+    isTabInteracting: Boolean,
+    onInteractingChange: (Boolean) -> Unit,
+    onScrubbingChange: (Boolean) -> Unit,
+    onAnimateToPage: (Int) -> Unit,
+    onOpenMenu: () -> Unit,
+    onHoverTick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val count = groupTitles.size.coerceAtLeast(1)
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val textMeasurer = rememberTextMeasurer()
+
+    val slotLabelStyle = remember {
+        TextStyle(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+    }
+    val horizontalTextPadPx = with(density) { 18.dp.toPx() }
+    val minSlotFloorPx = with(density) { 48.dp.toPx() }
+    val minCustomSlotWidthPx = with(density) { 64.dp.toPx() }
+    val fadeRampPx = with(density) { 26.dp.toPx() }
+    val maxEdgeFadePx = with(density) { 22.dp.toPx() }
+    val hInset = 4.dp
+    val vInset = 4.dp
+    val hInsetPx = with(density) { hInset.toPx() }
+    val vInsetPx = with(density) { vInset.toPx() }
+
+    val naturalWidthsPx = remember(groupTitles, density) {
+        FloatArray(groupTitles.size) { idx ->
+            val measured = textMeasurer.measure(
+                text = groupTitles[idx],
+                style = slotLabelStyle,
+                maxLines = 1,
+            ).size.width.toFloat()
+            (measured + horizontalTextPadPx).coerceAtLeast(minSlotFloorPx)
+        }
+    }
+
+    val isPagerDragging by remember(latestPagerState) {
+        derivedStateOf {
+            latestPagerState.isScrollInProgress && abs(latestPagerState.currentPageOffsetFraction) > 0.008f
+        }
+    }
+    val liftSpring = remember { LiquidKitSpring.swiftUI(0.28f, 0.82f).spec }
+    val liftFraction by animateFloatAsState(
+        targetValue = when {
+            isTabInteracting -> 1f
+            isPagerDragging -> 0.45f
+            else -> 0f
+        },
+        animationSpec = liftSpring,
+        label = "GroupPillCapsuleLift",
+    )
+
+    LiquidKitGlassSurface(
+        backdrop = backdrop,
+        shape = CircleShape,
+        modifier = modifier,
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            val pillWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+            val currentInnerWidthPx = (pillWidthPx - hInsetPx * 2f).coerceAtLeast(1f)
+            val layout = remember(naturalWidthsPx, restingInnerWidthPx, currentInnerWidthPx, minCustomSlotWidthPx) {
+                computeGroupPillLayout(
+                    naturalWidthsPx = naturalWidthsPx,
+                    restingInnerWidthPx = restingInnerWidthPx,
+                    currentInnerWidthPx = currentInnerWidthPx,
+                    minCustomSlotWidthPx = minCustomSlotWidthPx,
+                )
+            }
+            val latestLayout by rememberUpdatedState(layout)
+            val latestInnerWidthPx by rememberUpdatedState(currentInnerWidthPx)
+            val lastSampleRef = remember { arrayOfNulls<GroupPillSample>(1) }
+
+            val capsuleFillColor = if (isDarkTheme) {
+                Color.White.copy(alpha = lerp(0.16f, 0.22f, liftFraction))
+            } else {
+                Color.Black.copy(alpha = lerp(0.085f, 0.115f, liftFraction))
+            }
+            val borderBrush = remember(isDarkTheme) {
+                Brush.verticalGradient(
+                    colors = if (isDarkTheme) {
+                        listOf(
+                            Color.White.copy(alpha = 0.34f),
+                            Color.White.copy(alpha = 0.06f),
+                            Color.White.copy(alpha = 0.16f),
+                        )
+                    } else {
+                        listOf(
+                            Color.White.copy(alpha = 0.72f),
+                            Color.White.copy(alpha = 0.08f),
+                            Color.White.copy(alpha = 0.30f),
+                        )
+                    },
+                )
+            }
+
+            // Layer 1: Smooth sliding selection glass capsule
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(count, restingInnerWidthPx) {
+                        val touchSlop = viewConfiguration.touchSlop
+                        val longPressTimeout = viewConfiguration.longPressTimeoutMillis
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            if (down.isConsumed) return@awaitEachGesture
+                            val lastSample = lastSampleRef[0]
+                            val scrollAtDown = lastSample?.scrollX ?: 0f
+                            val hitIndex = lastSample?.indexAt(down.position.x - hInsetPx + scrollAtDown)
+                                ?: latestLayout.indexAt(down.position.x - hInsetPx + scrollAtDown)
+                            val vt = VelocityTracker()
+                            vt.addPosition(down.uptimeMillis, down.position)
+                            var totalDx = 0f
+                            var movedPastSlop = false
+                            var longPressTriggered = false
+                            var releasedCleanly = false
+                            var lastHoverTab = hitIndex
+                            val longPressJob = scope.launch {
+                                delay(longPressTimeout)
+                                if (!movedPastSlop) {
+                                    longPressTriggered = true
+                                    onOpenMenu()
+                                }
+                            }
+                            try {
+                                down.consume()
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!change.pressed) {
+                                        releasedCleanly = true
+                                        change.consume()
+                                        break
+                                    }
+                                    if (change.isConsumed || longPressTriggered) break
+                                    val dx = change.positionChange().x
+                                    totalDx += dx
+                                    vt.addPosition(change.uptimeMillis, change.position)
+                                    if (!movedPastSlop && abs(totalDx) > touchSlop) {
+                                        movedPastSlop = true
+                                        longPressJob.cancel()
+                                        onInteractingChange(true)
+                                    }
+                                    if (movedPastSlop && dx != 0f && count > 1) {
+                                        val pageSpanPx = (
+                                            latestPagerState.layoutInfo.pageSize +
+                                                latestPagerState.layoutInfo.pageSpacing
+                                            ).toFloat().coerceAtLeast(pagerWidthPx)
+                                        val curPos = (latestPagerState.currentPage + latestPagerState.currentPageOffsetFraction)
+                                            .coerceIn(0f, (count - 1).toFloat())
+                                        val slotW = lastSampleRef[0]?.activeSlotWidthAt(curPos)
+                                            ?: latestLayout.activeSlotWidthAt(curPos)
+                                        val deltaPages = dx / slotW
+                                        val targetPos = (curPos + deltaPages).coerceIn(0f, (count - 1).toFloat())
+                                        val clampedDelta = targetPos - curPos
+                                        if (abs(clampedDelta) > 0.0002f) {
+                                            latestPagerState.dispatchRawDelta(clampedDelta * pageSpanPx)
+                                        }
+                                        val hoverTab = targetPos.roundToInt().coerceIn(0, count - 1)
+                                        if (hoverTab != lastHoverTab) {
+                                            lastHoverTab = hoverTab
+                                            onHoverTick()
+                                        }
+                                    }
+                                    change.consume()
+                                }
+                            } finally {
+                                longPressJob.cancel()
+                                if (movedPastSlop) {
+                                    onInteractingChange(false)
+                                    val curPos = (latestPagerState.currentPage + latestPagerState.currentPageOffsetFraction)
+                                        .coerceIn(0f, (count - 1).toFloat())
+                                    val vx = vt.calculateVelocity().x
+                                    val slotW = lastSampleRef[0]?.activeSlotWidthAt(curPos)
+                                        ?: latestLayout.activeSlotWidthAt(curPos)
+                                    val velocityBias = (vx * 0.14f / slotW).coerceIn(-0.45f, 0.45f)
+                                    val target = (curPos + velocityBias).roundToInt().coerceIn(0, count - 1)
+                                    onAnimateToPage(target)
+                                } else if (releasedCleanly && !longPressTriggered) {
+                                    onScrubbingChange(false)
+                                    if (hitIndex == latestPagerState.currentPage) {
+                                        if (!latestPagerState.isScrollInProgress) {
+                                            onOpenMenu()
+                                        }
+                                    } else {
+                                        onHoverTick()
+                                        onAnimateToPage(hitIndex)
+                                    }
+                                }
+                            }
+                        }
+                    },
+            ) {
+                val capsuleModifier = Modifier
+                    .layout { measurable, constraints ->
+                        val sample = sampleGroupPillPosition(
+                            layout = latestLayout,
+                            position = selectedPositionProvider(),
+                            currentInnerWidthPx = latestInnerWidthPx,
+                            fadeRampPx = fadeRampPx,
+                        )
+                        val wPx = sample.lensWidth.roundToInt().coerceAtLeast(1)
+                        val hPx = (constraints.maxHeight - (vInsetPx * 2f).roundToInt()).coerceAtLeast(1)
+                        val placeable = measurable.measure(Constraints.fixed(wPx, hPx))
+                        val xPx = (hInsetPx + sample.lensLeft).roundToInt()
+                        val yPx = vInsetPx.roundToInt()
+                        layout(constraints.maxWidth, constraints.maxHeight) {
+                            placeable.place(xPx, yPx)
+                        }
+                    }
+                    .graphicsLayer {
+                        val lift = liftFraction
+                        scaleX = lerp(1f, 1.045f, lift)
+                        scaleY = lerp(1f, 1.08f, lift)
+                    }
+                    .clip(CircleShape)
+                    .let { base ->
+                        if (liftFraction > 0.03f) {
+                            base.drawBackdrop(
+                                backdrop = backdrop,
+                                shape = { CircleShape },
+                                effects = {
+                                    vibrancy()
+                                    blur(4.dp.toPx())
+                                    lens(
+                                        refractionHeight = 10.dp.toPx() * liftFraction,
+                                        refractionAmount = 16.dp.toPx() * liftFraction,
+                                        chromaticAberration = true,
+                                    )
+                                },
+                            )
+                        } else {
+                            base
+                        }
+                    }
+                    .background(capsuleFillColor, CircleShape)
+                    .border(0.75.dp, borderBrush, CircleShape)
+
+                Spacer(modifier = capsuleModifier)
+
+                // Layer 2: Clamped group labels strip with dynamic edge fade on overflowing sides only
+                val edgeFadeModifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = hInset, vertical = vInset)
+                    .clipToBounds()
+                    .graphicsLayer {
+                        val sample = sampleGroupPillPosition(
+                            layout = latestLayout,
+                            position = selectedPositionProvider(),
+                            currentInnerWidthPx = latestInnerWidthPx,
+                            fadeRampPx = fadeRampPx,
+                        )
+                        compositingStrategy = if (
+                            sample.leftFadeFraction > 0.01f || sample.rightFadeFraction > 0.01f
+                        ) {
+                            CompositingStrategy.Offscreen
+                        } else {
+                            CompositingStrategy.Auto
+                        }
+                    }
+                    .drawWithContent {
+                        drawContent()
+                        val sample = sampleGroupPillPosition(
+                            layout = latestLayout,
+                            position = selectedPositionProvider(),
+                            currentInnerWidthPx = latestInnerWidthPx,
+                            fadeRampPx = fadeRampPx,
+                        )
+                        val lFade = sample.leftFadeFraction
+                        val rFade = sample.rightFadeFraction
+                        if ((lFade > 0.01f || rFade > 0.01f) && size.width > maxEdgeFadePx * 2f) {
+                            val leftStop = ((maxEdgeFadePx * lFade) / size.width).coerceIn(0f, 0.25f)
+                            val rightStop = ((maxEdgeFadePx * rFade) / size.width).coerceIn(0f, 0.25f)
+                            val leftEdgeAlpha = 1f - lFade
+                            val rightEdgeAlpha = 1f - rFade
+                            drawRect(
+                                brush = Brush.horizontalGradient(
+                                    colorStops = arrayOf(
+                                        0f to Color.Black.copy(alpha = leftEdgeAlpha),
+                                        maxOf(0.005f, leftStop) to Color.Black,
+                                        minOf(0.995f, 1f - rightStop) to Color.Black,
+                                        1f to Color.Black.copy(alpha = rightEdgeAlpha),
+                                    ),
+                                ),
+                                blendMode = BlendMode.DstIn,
+                            )
+                        }
+                    }
+
+                Layout(
+                    content = {
+                        groupTitles.forEachIndexed { idx, title ->
+                            Box(
+                                modifier = Modifier.padding(horizontal = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                BasicText(
+                                    text = title,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = slotLabelStyle,
+                                    color = ColorProducer {
+                                        val dist = abs(idx - selectedPositionProvider()).coerceIn(0f, 1f)
+                                        lerpColor(ink, unselectedTabInk, dist)
+                                    },
+                                )
+                            }
+                        }
+                    },
+                    modifier = edgeFadeModifier,
+                ) { measurables, constraints ->
+                    val stripW = constraints.maxWidth.coerceAtLeast(1)
+                    val stripH = constraints.maxHeight.coerceAtLeast(1)
+                    val sample = sampleGroupPillPosition(
+                        layout = latestLayout,
+                        position = selectedPositionProvider(),
+                        currentInnerWidthPx = latestInnerWidthPx,
+                        fadeRampPx = fadeRampPx,
+                    )
+                    lastSampleRef[0] = sample
+                    val itemCount = minOf(measurables.size, sample.slotWidths.size)
+                    val placeables = Array(itemCount) { i ->
+                        val slotW = sample.slotWidths[i].roundToInt().coerceAtLeast(1)
+                        measurables[i].measure(Constraints.fixed(slotW, stripH))
+                    }
+                    layout(stripW, stripH) {
+                        val scrollShift = sample.scrollX.roundToInt()
+                        for (i in 0 until itemCount) {
+                            val x = sample.slotLefts[i].roundToInt() - scrollShift
+                            placeables[i].place(x, 0)
+                        }
+                    }
+                }
             }
         }
     }
